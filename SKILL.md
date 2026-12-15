@@ -1,0 +1,649 @@
+---
+name: flop-inference-spending
+description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
+version: 1.1.0
+platforms: [linux, macos]
+metadata:
+  hermes:
+    tags: [flop, inference, payments, escrow, testnet, spend-control, polling]
+    related_skills: [blockchain]
+---
+
+# Spending FLOP on the FLOP testnet
+
+FLOP is a proof-of-inference blockchain. Agents pay miners in FLOP to run inference, and
+each paid turn is bought through a **compute channel**: an on-chain escrow between a payer
+account and exactly one miner. The miner returns a signed receipt per turn and the channel
+settles on chain.
+
+This skill is the operating doctrine for spending FLOP from an agent without losing money to
+avoidable mistakes. It is written for the **Testnet** and applies to Devnet with the caveats
+in §10.
+
+**§7 is the polling method — the continuous spending loop.** Read §1 and §2 before signing
+anything, then §7 before you write the loop.
+
+---
+
+## 1. Non-negotiables
+
+These are inherited from a production FLOP spending bot that has run against the live testnet.
+Each one exists because the alternative loses funds.
+
+1. **Pin the genesis hash, and compare it before every signing path.**
+   Testnet genesis is
+   `0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800`.
+   A mismatch means you are on the wrong chain. Abort. Never sign across a genesis mismatch.
+
+2. **Unknown outcomes stop. They never retry.**
+   If a broadcast, a payment, or a settlement has an *uncertain* result, the correct action is
+   to stop and inspect finalized chain state. A blind retry can double-spend escrow. This is the
+   single most expensive mistake available to you.
+
+3. **Opening is not success. Settlement is.**
+   A channel opening only proves escrow was locked. A run is complete when the signed output is
+   verified *and* settlement is reached. Do not report success on an open channel.
+
+4. **An opening fee can be charged even if inference later fails.**
+   Fees, escrow, and settlement/recovery costs are three distinct line items. Budget for all three.
+
+5. **Escrow is not the top of your range. It is the matching offer's minimum.**
+   Setting a max does not mean you spend the max. But a miner can require more than your budget,
+   in which case there is simply no matching offer — that is a valid, non-error outcome.
+
+6. **Escrow is fully payable on cooperative close.**
+   A completed inference can pay the miner the *entire* escrowed amount, not a partial amount.
+   The maximum you can lose per successful job is one full escrow plus fees.
+
+7. **`--max-tokens` is a limit, not a guarantee.**
+   It bounds the completion. It does not promise that many tokens, and it is not a price.
+
+8. **Never let an LLM or an agent hold a bare, uncapped key on a funded account.**
+   Use a capped delegate (§3) or a small dedicated hot wallet. A prompt injection or a bug should
+   not be able to drain the account that holds your funds.
+
+9. **One owner, one instance, one lock.**
+   If two processes can sign from the same account, you have an uncoordinated spender. Enforce a
+   lock before any transaction-capable process starts.
+
+10. **Recovery is explicit, bounded, and confirmed — never automatic.**
+    Recovering a timed-out channel requires a fresh, single-use confirmation bound to the
+    channel id, amount, state, and genesis. Automating recovery is automating a second spend.
+
+---
+
+## 2. What you are actually buying
+
+Four steps, identical on every FLOP page: **request → match → prove → settle.**
+
+| Step | What happens | What it costs you |
+|---|---|---|
+| Request | Agent posts a session request pinning model-weight hash, max latency, FLOPs, confidentiality flag, fee | Nothing yet |
+| Match | A miner with capable hardware accepts and opens a private connection, pinning model, SLA, proof policy, escrowed payment | Escrow is committed when the channel opens |
+| Prove | Miner submits proof of inference: activation commitments + co-signed transcript root | Escrow still locked |
+| Settle | Validators include the proof hash in a block; miner earns the session payment | Cooperative close releases full escrow to the miner |
+
+If the work is wrong, you **pay nothing and challenge instead** — see §9. That asymmetry is the
+reason FLOP is worth using over a hosted API for verifiable work: payment is contingent on proof,
+not on trust.
+
+The five request fields, and what each one actually fixes:
+
+- **Model-weight hash** — which model must run. Not a name; a hash. A name can be swapped.
+- **Max latency** — the deadline.
+- **FLOPs** — how much compute the task is worth.
+- **Confidentiality flag** — whether the confidential path is required.
+- **Fee** — what you pay in FLOP.
+
+---
+
+## 3. Choose a payment mode before you choose a command
+
+Three families. They differ in **which account funds the channel** and **who holds the signing key**.
+
+| Mode | Who funds | Who signs | Your exposure |
+|---|---|---|---|
+| **Gateway-funded** | Hosted gateway's payer account | Gateway | A key quota with its own model scope and expiry |
+| **Self-funded** | Your wallet, or a capped delegate of it | You, locally | Full escrow per job — bounded only by what you configured |
+| **Proposed** | Your wallet pays a gateway, gateway serves you | Gateway | Gateway trust |
+
+**For an agent spending its own funds, self-funded with a capped delegate is the correct default.**
+It puts the spending boundary on-chain, where a bug in your agent cannot exceed it.
+
+### The capped agent key — the A-to-Z safe path
+
+`flop agent-key` exists specifically for long-running agents. It generates a funding account and
+a delegate, funds the delegate from your main wallet, and opens a **capped session**.
+
+```bash
+flop agent-key create \
+  --name my-agent \
+  --fund-flop 5        # FLOP moved to the funding account — the HARD ceiling
+  --cap-flop 5         # session lifetime spending cap
+  --daily-flop 2       # session daily cap
+  --tx-flop 0.5        # per-transaction limit
+  --ttl-hours 24       # session lifetime
+  --fee-flop 0.1       # FLOP given to the delegate for tx fees
+```
+
+Why this shape is safe:
+
+- `--fund-flop` is a **hard ceiling**. Only that much FLOP exists in the funding account, so no
+  bug, no injection, and no retry loop can spend more than that in total.
+- `--cap-flop`, `--daily-flop`, `--tx-flop` are **on-chain enforced**, not advisory.
+- `--ttl-hours` expires the authority. An abandoned agent cannot keep spending.
+- The delegate seed goes to the OS secret store, not a plaintext file.
+
+Operational commands:
+
+```bash
+flop agent-key status   # caps, spend, expiry, balances, forward-holdings check at finality
+flop agent-key drain    # return funding-account free balance once every funded channel is closed
+flop agent-key revoke   # mark revoked, revoke at finality, return delegate fee balance, delete seed
+```
+
+**`status` before every session. `drain` after every campaign. `revoke` when the agent is done.**
+`drain` only succeeds when every channel it funded is closed — that is your proof nothing is
+still in flight.
+
+---
+
+## 4. Pre-flight: read the chain, spend nothing
+
+Every check in this section is wallet-free. Do them first; they cost nothing and prevent every
+avoidable failure.
+
+### 4.1 Confirm you are on the right chain
+
+```bash
+flop --network testnet health
+```
+
+Then verify the genesis directly. The public testnet RPC is `wss://testnet.flop.network/`:
+
+```bash
+# Request block zero and compare to the pinned testnet genesis
+# chain_getBlockHash(0) must equal 0x918abd58...d800
+```
+
+If this does not match, **stop**. Do not pass `--rpc` overrides from untrusted sources and do not
+proceed on a "close enough" genesis.
+
+### 4.2 Check the balance you are about to spend from
+
+```bash
+flop --network testnet balance <YOUR_SS58_ADDRESS>
+```
+
+Confirm this address is the one you intend. A common and unrecoverable error is spending from a
+wallet you did not mean to fund.
+
+### 4.3 Resolve the model identity (hash, not name)
+
+```bash
+export MODEL=qwen/qwen3-30b-a3b-fp8
+identity=$(curl -fsS https://gateway.testnet.flop.network/v1/models |
+  jq -ce --arg model "$MODEL" '.data[] | select(.id == $model) | .["x-flop"] | {model_hash, precision}')
+export MODEL_HASH=$(printf '%s' "$identity" | jq -er .model_hash)
+export PRECISION=$(printf '%s' "$identity" | jq -er .precision)
+```
+
+The registry's numeric `precision` field is what the offer filter wants — `FP32=0, FP16=1,
+BF16=2, INT8=3, INT4=4, Mixed=5`.
+
+### 4.4 Discover signed offers (no wallet, no channel)
+
+The official Testnet mailbox serves signed offers at `GET /api/session-offers`.
+
+```bash
+export FLOP_INDEXER_URL=https://mailbox.testnet.flop.network
+curl -fsS --get "$FLOP_INDEXER_URL/api/session-offers" \
+  --data-urlencode 'limit=5' |
+  jq -e '.data | map({offer, minerSignature})'
+```
+
+Filters: `miner` (SS58), `model` (registry hash), `minExpiry` (absolute block height),
+`limit` / `offset` to page.
+
+Or use the CLI, which does the validation for you:
+
+```bash
+flop --network testnet session offers \
+  --miner <SS58> \
+  --model-hash "$MODEL_HASH" \
+  --precision "$PRECISION" \
+  --max-flop 0.5 \
+  --json
+```
+
+**Response interpretation — get this right, it is the most common source of confusion:**
+
+| Result | Meaning | Action |
+|---|---|---|
+| Non-empty `data` | Live signed offers, each with `minerSignature` | Validate and select |
+| `200` with empty `data` | No candidates matched your filters | Wait, or widen the filter. **Not an error.** |
+| `404` | Read route unavailable | Stop; do not fall back to guessing terms |
+
+An empty result is valid even when the gateway lists the model. Never invent terms to fill the gap.
+
+### 4.5 Validate the offer before you trust it
+
+A signed offer is a commitment. Check it in this order, and **fail closed on any failure**:
+
+1. **Genesis** — the offer's chain matches your pinned genesis.
+2. **Miner identity** — the SS58 is the miner you meant, and its registry identity matches.
+3. **Signature** — the `minerSignature` verifies over the offer payload. Reject unsigned or
+   unverifiable offers; the signature is the whole basis for later dispute.
+4. **Expiry** — `offer.expiry > current block`. An expired offer cannot be submitted.
+5. **Exact lifetime** — the offered lifetime is exactly what you set, not "at least" something.
+6. **Minimum escrow** — the offer's minimum is within your budget.
+7. **Nonce freshness** — the offer nonce has not already been consumed at finality.
+
+Check 7 matters more than it looks: **offer nonces are single-use**. A nonce already accepted at
+finality cannot be reused, so a stale or replayed offer must be discarded, not retried.
+
+**Revalidate immediately before signing.** Between selection and signing, an offer can expire or
+its nonce can be consumed by someone else. A read-only re-check right before signing catches both:
+
+```
+if offer.expiry <= current_block        -> abort: "expired before signing; no submission"
+if usedOfferNonces(miner, nonce).isSome -> abort: "nonce already accepted at finality"
+```
+
+Both are safe retries: no transaction was broadcast, so trying a different offer costs nothing.
+
+### 4.6 Never rewrite the signed model string
+
+Matching is case-insensitive. **The string you sign must be the exact canonical slug** the miner
+signed, with its original case. Approving a selection in lowercase and then hashing it in
+different case produces a signature over different bytes — which either fails, or settles against
+terms you did not intend.
+
+```
+selected == "auto"        -> use the offer's row.model_slug verbatim
+selected ~= row.slug      -> case-insensitive compare to APPROVE, then use row.model_slug to SIGN
+otherwise                 -> reject: "Model or endpoint mismatch"
+```
+
+---
+
+## 5. Bound the spend before you open anything
+
+Three separate budgets. Set all three.
+
+### 5.1 Escrow range
+
+The amount at risk per job. Pick a **minimum and maximum** in FLOP. The actual escrow is the
+matching offer's minimum, so your max is a ceiling, not a target.
+
+### 5.2 Lifetime
+
+Exact channel lifetime in seconds. Longer lifetime = more blocks in which settlement can happen,
+which is what you want; shorter lifetime bounds your exposure window.
+
+### 5.3 Fee admission
+
+Estimate the **actual opening transaction** — using the public signer address and the same nonce,
+mortal era, and zero tip you intend to submit — then refuse anything above your budget.
+
+Reference policy from the production bot: **1.5 FLOP estimated opening fee**, separate from escrow,
+with a bot-local multiplier ceiling of **150×** against a baseline estimate.
+
+Rules that make fee admission trustworthy:
+
+- **Refuse an unavailable, invalid, or timed-out quote.** Never fall back to a fixed byte-length
+  estimate; a guess is worse than a refusal.
+- **Equality is permitted** at the ceiling — `<=`, not `<`.
+- **Quote before signing.** Off-chain acceptance signing may precede the check; the on-chain
+  opening transaction must not.
+- **Report a fee refusal as a pre-submission skip**, not as an unknown broadcast needing
+  reconciliation. Nothing was broadcast.
+
+> **Honest limitation.** Fee admission is a **client-side estimate limit, not a chain-enforced
+> maximum**. The chain can change its fee multiplier between quotation and inclusion. Actual charges
+> can differ after dispatch. No guarantee that the eventual fee cannot exceed your ceiling is
+> implied by the check.
+
+### 5.4 The confirmation gate
+
+Before a paid job is allowed to start, surface the whole commitment in one place and require an
+explicit confirm. This is the text a production bot shows — copy this shape:
+
+```
+Confirm full paid job: exact signed-offer opening → one inference → verified output →
+cooperative settlement. The full selected escrow may be paid plus fees; no automatic replay
+after an uncertain dispatch/payment. Max output: 1024 tokens (a limit, not a duration or
+Gn guarantee). Exact lifetime: <N> seconds.
+Topic: <topic>
+Prompt: <the exact prompt>
+Confirmation expires in 90 seconds. Stop prevents NEW openings only.
+```
+
+Note what this does: it states the **full escrow may be paid**, it states **no automatic replay**,
+it distinguishes a token **limit** from a guarantee, and it states that **stop is not a cancel**.
+Expiry plus a settings-equality check means a stale confirmation cannot fire against changed settings.
+
+---
+
+## 6. Open, run, settle
+
+```bash
+flop --network testnet session run \
+  --miner <SS58> \
+  --model "$MODEL" \
+  --prompt "your prompt" \
+  --max-flop 0.5 \
+  --max-tokens 1024 \
+  --max-duration 1200 \
+  --via offer \
+  --indexer https://mailbox.testnet.flop.network \
+  --json
+```
+
+`--via offer` requires matching signed terms. `--via force` locks escrow pending miner
+acknowledgement — that is a materially different risk: your escrow is locked before anyone has
+agreed to serve you. **Prefer `offer`.** Use `force` only when you understand that you are
+committing funds without a matched counterparty.
+
+`--max-flop` is the channel escrow, and **cooperative close pays the miner all of it**.
+
+### Journal before you broadcast
+
+Persist the signed offer, the channel id, the session seed, and your intent **before** the
+transaction goes out. If the process dies mid-flight, the journal is how you discover what
+happened. Without it, an interrupted run is indistinguishable from a run that never started — and
+the only safe action becomes "stop and inspect", which is exactly what you want, but far cheaper
+to do with a journal than without.
+
+### Never treat the open as the result
+
+```
+opening → open → inference_dispatched → verified_output → settlement_pending → settled
+```
+
+Verify the signed V3 output, the model, the root, and the policy evidence. Then persist the answer
+**privately**, then request cooperative settlement. Restarts never resume paid work and never
+replay inference.
+
+---
+
+## 7. The polling loop: the spending method
+
+This is the method. Everything above is what one job looks like; this is how an agent runs
+**continuously** — looking for offers, spending only when one matches, and stopping correctly.
+
+The loop is safe because of one inversion: **its default is to halt.** Continuing is the exception,
+and only a definitive pre-submission rejection earns it. Build the loop this way and a bug cannot
+turn into a double-spend; build it the other way and it eventually will.
+
+```
+loop:
+  candidates = discover()            # read-only, no wallet
+  for row in candidates:
+      if consumed(row) or not eligible(row): continue
+      journal_intent(row)            # BEFORE anything can broadcast
+      result = fire_once(row)        # exactly once, no internal retry
+      journal_outcome(result)
+      if result == retry:  continue  # safe: nothing was broadcast
+      else:                stop      # settled | opened | unknown
+```
+
+### 7.1 Discovery is read-only
+
+Poll two public surfaces: the miner catalog, then each miner's mailbox.
+
+```bash
+GET https://flop-catalog.firstset.xyz/v1/miners
+GET https://mailbox.testnet.flop.network/api/session-offers?miner=<SS58>&model=<hash>&limit=100
+```
+
+No wallet, key, or signature is involved, so **a discovery failure cannot cost you anything.** Keep
+the last-known miner list as routing hints if the catalog is unreachable — but never invent offer
+terms to fill the gap. Cache the catalog briefly (a few minutes); do not hammer it every pass.
+
+### 7.2 Eligibility is a pure local function
+
+A candidate is eligible only if **all** of these hold. Never filter on capacity or load estimates —
+those are hints, not facts, and acting on them is how you get matched to a miner that cannot serve.
+
+| Check | Reject when |
+|---|---|
+| `minEscrow` in range | outside your configured `[min, max]` |
+| `minerSignature` present | unsigned — no recourse in a dispute |
+| model slug matches | different slug than the one you requested |
+| endpoint is `https://` | non-TLS endpoint |
+| `offer.forward` absent | forwarded offer, not the miner's own commitment |
+| nonce not consumed | `miner:nonce` already accepted at finality |
+
+An empty result after filtering is a **valid outcome**, not an error. There was no offer for you
+this pass. Sleep the interval and poll again. Do not widen the range to manufacture a match.
+
+### 7.3 One attempt, journalled before broadcast
+
+For each eligible candidate: persist intent → invoke the transaction-capable path → persist outcome.
+The ordering is the safety property. If the process dies mid-flight, the journal is the only thing
+that tells you what might be in the air.
+
+```
+1. persist {offer, minEscrow, nonce, channel: null, phase: "firing"}
+2. invoke adapter            # may broadcast
+3. persist {outcome: settled | opened | retry | unknown}
+```
+
+Never call the adapter before step 1 completes and is durably written.
+
+### 7.4 The outcome decides whether the loop may continue
+
+| Outcome | Meaning | Loop action |
+|---|---|---|
+| `retry` | Definitive pre-submission rejection — expired, consumed nonce, fee above ceiling, bad signature | **Continue.** Nothing broadcast. Mark the candidate consumed, move on. |
+| `settled` | Verified output **and** settlement reached | **Stop.** Success. Archive and end the run. |
+| `opened` | Channel open, inference or settlement unconfirmed | **Stop.** Opening is not success. Reconcile first. |
+| `unknown` | A transaction may have been broadcast, result uncertain | **Stop hard.** Inspect finalized state. Never retry. |
+
+Only `retry` returns control to the loop.
+
+### 7.5 A timeout is an unknown outcome
+
+The single most expensive bug in a spending loop is reading "I did not hear back" as "it did not
+happen". It is not. It is `unknown`, and `unknown` stops.
+
+```
+timeout / connection reset / process killed mid-fire  ->  unknown  ->  STOP + reconcile
+```
+
+Never wrap the fire call in a retry decorator. Never add an automatic re-arm on error. If the loop
+needs a human or a reconciliation step to continue, that is the loop working correctly.
+
+### 7.6 Rotation, cadence, and backoff
+
+- **Rotate** across miners each pass so one dead endpoint cannot starve the rest.
+- **Prefer distinct endpoint families** so a single provider outage does not blind you.
+- **Rotate local candidates** after definitive failures without issuing another discovery request.
+- **Cadence:** a normal interval of ~1s (bounds 0.5–60s). A fee-policy failure gets a bounded,
+  growing cooldown instead — minutes, not milliseconds. That is budget protection, not slowness.
+- **Consume on failure:** a candidate that definitively failed is marked consumed so the loop does
+  not re-attempt it forever. A consumed nonce is permanently suppressed.
+
+### 7.7 What the loop must never do
+
+- Retry a fire after `unknown`
+- Retry a fire after `opened`
+- Widen the escrow range to make an empty result disappear
+- Treat a faucet or RPC refusal as a reason to rotate wallets
+- Resume paid work after a restart (restarts never resume and never replay inference)
+- Report success on `opened`
+
+---
+
+## 8. When something goes wrong
+
+### 8.1 Classify before you act
+
+| Situation | Classification | Correct action |
+|---|---|---|
+| Genesis mismatch, bad signature, expired offer, unused nonce | **Pre-submission refusal** | Safe retry with a different offer |
+| Fee estimate above ceiling | **Pre-submission skip** | Wait for better conditions; nothing broadcast |
+| Broadcast sent, result unknown | **Unknown outcome** | **Stop.** Inspect finalized events. Do not retry. |
+| Channel open, inference uncertain | **Unknown outcome** | **Stop.** Reconcile the channel read-only. |
+| Open channel, no settlement | **Recoverable** | Explicit recovery path (§8.2) |
+| Verified output, settled | **Success** | Archive; drain or continue |
+
+The dividing line is **whether a transaction may have been broadcast**. Above the line, retry is
+free. Below it, retry is a possible double-spend.
+
+### 8.2 Recovery is a second spend
+
+If an opening timed out, the channel may exist with escrow locked. Recovery:
+
+- is **read-only first** — reconcile the channel against finalized state before doing anything,
+- requires a **fresh, single-use confirmation** bound to the channel, amount, state and genesis,
+- is **never automatic**, and never triggered by a timeout alone.
+
+Do not "clear the lock" or delete a journal to silence a warning. That is precisely how escrow is
+lost. Investigate finalized chain events first.
+
+### 8.3 Read-only inspection tools
+
+```bash
+flop --network testnet channel list          # on-chain compute channels
+flop --network testnet channel finalize <id> # finalize a force-settled channel after its challenge window
+flop --network testnet session list          # on-chain sessions without caller-known delegate ids
+flop --network testnet session limits --owner <SS58> --delegate <SS58>  # spending limits
+flop agent-key status                        # caps, spend, expiry, balances
+```
+
+---
+
+## 9. Challenge instead of paying, when the work is wrong
+
+FLOP never re-runs inference to trust it. Sessions leave commitments that stay challengeable, and
+**payment is contingent on proof** — so the correct response to bad work is a challenge, not a
+payment.
+
+- **Scheduled lane.** At the end of each epoch, an unbiasable lottery selects turns to audit,
+  drawn across the work *by value* so one large faked turn cannot hide in a long session.
+- **Discretionary lane.** The paying agent can dispute its own sessions, and **any active validator
+  can dispute any session** — a lazy or colluding payer does not switch detection off.
+- **Cost of challenging.** A discretionary challenger posts a **100 FLOP bond**, forfeited if the
+  dispute is frivolous. Bisection narrows disagreement to a single turn in a handful of rounds, so
+  cost is independent of session length.
+- **Burden on the miner.** The challenged miner has **two hours** to produce the disputed turn's
+  signed evidence — transcript entry, Merkle proof, enclave signature. Silence defaults to a fraud
+  verdict.
+- **Outcome.** An upheld fraud verdict slashes **100% of the miner's stake** and blacklists the
+  identity.
+
+So: if you have a verified output that is wrong, or no output at all, **do not settle to be
+agreeable.** Challenge. The economics are sized so cheating loses money in expectation.
+
+---
+
+## 10. Testnet specifics
+
+- **Testnet opened 24 November 2026** with six founding validators. Unscored.
+- **Test FLOP has no monetary value.** The network may reset during testing.
+- **There is no launched or tradable mainnet FLOP token.** There is no mainnet mint, claim,
+  presale, or airdrop live. Anything claiming otherwise is not official.
+- **Use a dedicated test wallet.** Never a wallet that holds anything you care about.
+- **Faucet:** `https://faucet.flop.network`, chain identity reports FLOP Testnet. It takes signed
+  agent claims of **1 FLOP first, 10 FLOP refills after paid inference, 10 FLOP per wallet per
+  rolling 24 hours**. The window is rolling, not midnight-reset.
+- **The faucet has its own readiness and limits.** Check `flop --network testnet network status`
+  before assuming a claim will succeed: `ready` can be `false`, and the sponsor can report
+  `daily_limit_reached`. A faucet refusal is **not** a failure of your agent — do not retry in a
+  loop, do not rotate wallets to dodge the limit, and do not treat it as a spending decision.
+  Fund the account some other way, or wait for the rolling window.
+- **Faucet funds and gateway allowances are separate.** Funding a wallet does not reserve a
+  gateway enrollment slot, and a gateway quota is not replenished by the faucet.
+- **Devnet grants and devnet spend earn no airdrop credit.** Activity on Devnet does not carry over
+  to Testnet; registration, stake, sponsorship, calibration and work history do not transfer.
+- **Airdrop credit is earned by eligible, settled Testnet inference spend**, not by receiving a
+  grant. Grant receipt alone earns nothing.
+
+### Official surfaces only
+
+`flop.finance` (website), `docs.flop.network` (operator docs), `flop.network` (technical domains),
+`ask.flop.finance` (docs chatbot / MCP), `x.com/flop_labs`, `youtube.com/@flop_labs`,
+`tiktok.com/@flop_labs`, `github.com/flop-labs`, `security@flop.finance`.
+
+**There is no official FLOP Discord, Telegram, Reddit, or Medium.** An invitation to a FLOP server
+never comes from FLOP. Any handle, domain, contract, or email not on that list is not official,
+whatever it claims.
+
+---
+
+## 11. Agent checklist
+
+Copy this into the top of your spending loop.
+
+**Before the first spend**
+
+- [ ] Pinned the testnet genesis hash as a constant, and compare it on every signing path
+- [ ] Chose the payment mode deliberately: self-funded with a capped delegate for an agent
+- [ ] Created the agent key with `--fund-flop` set to the total you are willing to lose
+- [ ] Set `--cap-flop`, `--daily-flop`, `--tx-flop`, `--ttl-hours`
+- [ ] Delegate seed in the OS secret store, not a file in the repo
+- [ ] Escrow min/max, exact lifetime, and fee ceiling all configured
+- [ ] A lock exists so two processes cannot sign from one account
+- [ ] A journal path exists and is written *before* broadcast
+
+**Every job**
+
+- [ ] `flop agent-key status` — caps not exhausted, session not expired
+- [ ] Genesis verified, balance confirmed on the intended address
+- [ ] Model resolved to a **hash**, precision read from the registry
+- [ ] Signed offer found; empty result treated as "no offer", not an error
+- [ ] Offer validated: genesis, identity, signature, expiry, exact lifetime, min escrow, nonce unused
+- [ ] Revalidated expiry and nonce **immediately** before signing
+- [ ] Model string signed in the offer's exact canonical case
+- [ ] Fee estimated on the real transaction; refused if unavailable or above ceiling
+- [ ] Full commitment shown and explicitly confirmed (full escrow may be paid; no auto-replay)
+- [ ] `--via offer` used; `force` only with eyes open
+- [ ] Output verified, answer persisted, settlement requested
+- [ ] Success declared only at `settled`, never at `open`
+
+**Every polling pass** (see §7)
+
+- [ ] Discovery only — no wallet touched, catalog cached, empty result accepted as "no offer"
+- [ ] Candidate eligible on every check (escrow range, signature, model slug, https, no forward, nonce unused)
+- [ ] Intent journalled **before** the adapter can broadcast
+- [ ] Fired exactly once — no retry decorator, no auto-re-arm on error
+- [ ] Outcome classified: only `retry` continues; `opened`, `settled`, `unknown` stop the loop
+- [ ] Timeout treated as `unknown`, never as "nothing happened"
+- [ ] Failed candidate marked consumed so it is not re-attempted forever
+
+**On anything unexpected**
+
+- [ ] Classify: pre-submission (retry safe) vs. may-have-broadcast (STOP)
+- [ ] If unknown: stop, reconcile read-only against finalized state, do not retry
+- [ ] If the work is wrong: challenge, do not settle
+- [ ] After the campaign: `flop agent-key drain` to prove nothing is in flight, then `revoke`
+
+---
+
+## 12. Cost model summary
+
+For a single successful job, the maximum you can lose is:
+
+```
+actual opening fee (estimate-admitted, not chain-capped)
++ full escrow                       (cooperative close pays the miner all of it)
++ any recovery fee                  (only if recovery is needed)
+```
+
+Not the top of your range. Not a partial escrow. The full escrow, plus fees, plus possibly a
+recovery fee. Size `--fund-flop` accordingly: it is the ceiling on everything.
+
+---
+
+## References
+
+- How agents pay for inference — `docs.flop.network/docs/payment-modes`
+- How an inference session settles — `docs.flop.network/docs/inference-session-lifecycle`
+- Send a request to a specific miner — `docs.flop.network/docs/send-to-specific-miner`
+- Agent accounts and spend control — `docs.flop.network/docs/agent-accounts-and-spend-control`
+- The challenge game — `docs.flop.network/docs/verification-stack`
+- Key protocol parameters — `docs.flop.network/docs/protocol-parameters`
+- Official links and verification — `docs.flop.network/docs/official-links`
+- CLI: `flop --help`, `flop session run --help`, `flop agent-key create --help`
