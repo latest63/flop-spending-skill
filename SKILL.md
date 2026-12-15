@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.1.0
+version: 1.2.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -40,33 +40,44 @@ Each one exists because the alternative loses funds.
    to stop and inspect finalized chain state. A blind retry can double-spend escrow. This is the
    single most expensive mistake available to you.
 
-3. **Opening is not success. Settlement is.**
+3. **Reject before you sign. Every check that can fail is wallet-free.**
+   Run all thirteen gates in §4.5 on a read-only RPC connection with **no wallet loaded**. A
+   rejection there costs nothing and returns `retry`. A rejection after signing costs a fee and
+   often locks escrow. This ordering is the difference between a high settlement rate and a
+   channel graveyard.
+
+4. **Opening is not success. Settlement is.**
    A channel opening only proves escrow was locked. A run is complete when the signed output is
    verified *and* settlement is reached. Do not report success on an open channel.
 
-4. **An opening fee can be charged even if inference later fails.**
+5. **Size lifetime for the whole job, not the prompt.**
+   `openedAt + maxDuration` is a hard deadline, and settlement is a second transaction that needs
+   its own fee and finality wait inside it. See §5.2 — this is the most common cause of channels
+   that open and never settle.
+
+6. **An opening fee can be charged even if inference later fails.**
    Fees, escrow, and settlement/recovery costs are three distinct line items. Budget for all three.
 
-5. **Escrow is not the top of your range. It is the matching offer's minimum.**
+7. **Escrow is not the top of your range. It is the matching offer's minimum.**
    Setting a max does not mean you spend the max. But a miner can require more than your budget,
    in which case there is simply no matching offer — that is a valid, non-error outcome.
 
-6. **Escrow is fully payable on cooperative close.**
+8. **Escrow is fully payable on cooperative close.**
    A completed inference can pay the miner the *entire* escrowed amount, not a partial amount.
    The maximum you can lose per successful job is one full escrow plus fees.
 
-7. **`--max-tokens` is a limit, not a guarantee.**
+9. **`--max-tokens` is a limit, not a guarantee.**
    It bounds the completion. It does not promise that many tokens, and it is not a price.
 
-8. **Never let an LLM or an agent hold a bare, uncapped key on a funded account.**
-   Use a capped delegate (§3) or a small dedicated hot wallet. A prompt injection or a bug should
-   not be able to drain the account that holds your funds.
+10. **Never let an LLM or an agent hold a bare, uncapped key on a funded account.**
+    Use a capped delegate (§3) or a small dedicated hot wallet. A prompt injection or a bug should
+    not be able to drain the account that holds your funds.
 
-9. **One owner, one instance, one lock.**
-   If two processes can sign from the same account, you have an uncoordinated spender. Enforce a
-   lock before any transaction-capable process starts.
+11. **One owner, one instance, one lock.**
+    If two processes can sign from the same account, you have an uncoordinated spender. Enforce a
+    lock before any transaction-capable process starts.
 
-10. **Recovery is explicit, bounded, and confirmed — never automatic.**
+12. **Recovery is explicit, bounded, and confirmed — never automatic.**
     Recovering a timed-out channel requires a fresh, single-use confirmation bound to the
     channel id, amount, state, and genesis. Automating recovery is automating a second spend.
 
@@ -228,18 +239,29 @@ An empty result is valid even when the gateway lists the model. Never invent ter
 
 ### 4.5 Validate the offer before you trust it
 
-A signed offer is a commitment. Check it in this order, and **fail closed on any failure**:
+A signed offer is a commitment. Check it in this order, and **fail closed on any failure**.
+Every one of these is read-only: **do them all before the wallet is loaded.**
 
-1. **Genesis** — the offer's chain matches your pinned genesis.
-2. **Miner identity** — the SS58 is the miner you meant, and its registry identity matches.
-3. **Signature** — the `minerSignature` verifies over the offer payload. Reject unsigned or
-   unverifiable offers; the signature is the whole basis for later dispute.
-4. **Expiry** — `offer.expiry > current block`. An expired offer cannot be submitted.
-5. **Exact lifetime** — the offered lifetime is exactly what you set, not "at least" something.
-6. **Minimum escrow** — the offer's minimum is within your budget.
-7. **Nonce freshness** — the offer nonce has not already been consumed at finality.
+| # | Gate | Reject when |
+|---|---|---|
+| 1 | Genesis | RPC genesis ≠ pinned testnet genesis |
+| 2 | Freshness | finalized head stale, or best−finalized ≥ half the era period |
+| 3 | Miner signature | `minerSignature` does not verify over the offer payload |
+| 4 | Lifetime | offered lifetime ≠ your requested duration (see 4.6) |
+| 5 | Fee profile | `offer.feeProfile` ≠ current on-chain profile |
+| 6 | Expiry | `offer.expiry <= finalized block` |
+| 7 | maxTurns | outside the runtime's allowed settlement turns |
+| 8 | Nonce | `usedOfferNonces(miner, nonce).isSome` at finality |
+| 9 | Model registry | model status ≠ `Verified` |
+| 10 | Model identity | hash decodes to a different name than you requested |
+| 11 | Precision | offer precision not in the model's supported set |
+| 12 | Root / policy | measured root or decode policy missing or ambiguous |
+| 13 | Escrow | `minEscrow` outside your range, zero, or the offer is `forward`ed |
 
-Check 7 matters more than it looks: **offer nonces are single-use**. A nonce already accepted at
+**The ordering is the point.** Gates 1–13 all run with no wallet loaded, so a rejection costs
+nothing and returns `retry`. Only after all thirteen pass do you unlock the keyring and sign.
+
+Check 8 matters more than it looks: **offer nonces are single-use**. A nonce already accepted at
 finality cannot be reused, so a stale or replayed offer must be discarded, not retried.
 
 **Revalidate immediately before signing.** Between selection and signing, an offer can expire or
@@ -280,6 +302,37 @@ matching offer's minimum, so your max is a ceiling, not a target.
 
 Exact channel lifetime in seconds. Longer lifetime = more blocks in which settlement can happen,
 which is what you want; shorter lifetime bounds your exposure window.
+
+**This is the single most common cause of channels that open but never settle.** Read it twice.
+
+The channel's hard deadline is `openedAt + maxDuration` blocks. Settlement is a **second
+transaction** — its own signature, its own fee, its own finality wait — and it must fit inside that
+same deadline, after inference has already consumed some of it.
+
+```
+lifetime must cover:  inference  +  settlement tx  +  finality margin
+                      (not just the prompt)
+```
+
+There is also an **exact** match requirement: the offered lifetime must equal the duration you
+requested, after converting through the finalized block time.
+
+```
+granted_ms = offer.maxDuration * blockMs        # blockMs = babe.expectedBlockTime at finalized head
+requested_ms = your_duration_seconds * 1000
+if granted_ms != requested_ms  ->  reject "Lifetime mismatch; no submission"
+```
+
+This is a **pre-submission rejection** (nothing signed, nothing broadcast) so it is a safe `retry`.
+That is exactly why it belongs in the wallet-free gate list and not at close time.
+
+The failure mode when you ignore it: your request lands slightly outside what the miner signed,
+your agent opens anyway on the loose path, inference completes, and then the close cannot be
+fitted and finalized before `openedAt + maxDuration`. The result is `settlement_pending` with
+escrow locked and no output banked. That is the graveyard most low-success agents live in.
+
+Before you open, compute `openedAt + maxDuration` in blocks and confirm it covers the whole job.
+If it does not, do not open — pick a different offer.
 
 ### 5.3 Fee admission
 
