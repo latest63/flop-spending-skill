@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.2.0
+version: 1.3.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -293,10 +293,79 @@ otherwise                 -> reject: "Model or endpoint mismatch"
 
 Three separate budgets. Set all three.
 
+### 5.0 Parameter intake — ask for these five values first
+
+After setup, **stop and collect the run parameters before you discover or open anything.** Do not
+invent them and do not silently inherit them from a previous session. Present them as a table with
+the defaults pre-filled, so the human can accept the whole block with one word or change one line.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| **Escrow range** | `0.1 – 2` FLOP | Per-job exposure. `min` filters offers; `max` is a hard ceiling, never a target. |
+| **Model** | `auto` | `auto` = any model that passes the registry gate (status `Verified`, hash resolves). A slug or hash pins exactly one. |
+| **Lifetime** | `1200` s | Must cover inference **+** settlement tx **+** finality margin (§5.2). |
+| **Prompt** | *the lengthy-output prompt* | The task text. Use the shipped prompt in §5.0a — it is written to **force a long, structured answer** so the completion actually uses the token budget instead of returning three sentences. |
+| **Token limit** | `1024` | Upper bound on the completion. A limit, not a guarantee, and not a price. |
+
+Ask like this — one block, defaults visible, nothing hidden:
+
+```
+Ready to run with:
+  escrow    0.1 – 2 FLOP
+  model     auto
+  lifetime  1200 s
+  prompt    <first line> … (lengthy-output prompt)
+  tokens    1024
+Confirm or change any line.
+```
+
+`auto` model does **not** mean "accept anything". It means the model gate is the only model
+constraint: every candidate must still pass registry, precision and root/policy checks (§4.5, §8).
+It is a **selection policy, not a relaxation of the gates.**
+
+Once confirmed, these five values are **fixed for the whole campaign**. The loop may substitute
+miners freely inside them (§5.4, §7). Only a change to one of these five needs a new confirmation.
+
+### 5.0a The lengthy-output prompt
+
+A bare question gets a short answer, and a short answer wastes a paid channel. The prompt must
+**demand structure and depth** — that is what makes a 1024-token ceiling worth paying for. This is
+the shape the bot ships, and it is safe to paste verbatim:
+
+```
+Context
+{one or two sentences of real background on the topic}
+
+Task
+Analyze this single topic: {title}. {the actual question}
+
+Use clear headings and provide a thorough, logically organized answer within the output budget.
+1. Explain the underlying mechanism step by step, stating assumptions and distinguishing
+   stable facts from uncertain claims.
+2. Compare 2–3 relevant alternatives, giving the pros and cons of each.
+3. Give 2 concrete examples and 1 counterexample that tests the limits of your reasoning.
+4. Discuss the key tradeoffs and finish with a justified practical verdict.
+Avoid padding, invented measurements, and unsupported guarantees.
+```
+
+Three properties make it work:
+
+- **Numbered deliverables.** The model cannot answer with a paragraph; it has to hit four sections.
+- **A counterexample demand.** This is the cheapest way to force real reasoning instead of a summary.
+- **An explicit anti-padding clause.** "Lengthy" and "padded" are different things. Without the last
+  line you get filler; with it you get structure.
+
+Rotate the topic between runs rather than re-sending an identical prompt — the same prompt across
+many channels looks like farming and gives you nothing new to read.
+
 ### 5.1 Escrow range
 
 The amount at risk per job. Pick a **minimum and maximum** in FLOP. The actual escrow is the
 matching offer's minimum, so your max is a ceiling, not a target.
+
+`0.1 – 2` is a sane testnet default: wide enough to match a real spread of miners, small enough
+that a full cooperative close on the worst case is still trivial. A narrow range near the top of
+the market is how agents end up with an empty candidate set and no idea why.
 
 ### 5.2 Lifetime
 
@@ -363,10 +432,11 @@ Before a paid job is allowed to start, surface the whole commitment in one place
 explicit confirm. This is the text a production bot shows — copy this shape:
 
 ```
-Confirm full paid job: exact signed-offer opening → one inference → verified output →
-cooperative settlement. The full selected escrow may be paid plus fees; no automatic replay
-after an uncertain dispatch/payment. Max output: 1024 tokens (a limit, not a duration or
-Gn guarantee). Exact lifetime: <N> seconds.
+Confirm full paid job: within these bounds, one signed-offer opening → one inference →
+verified output → cooperative settlement. The full selected escrow may be paid plus fees;
+no automatic replay after an uncertain dispatch/payment. Max output: 1024 tokens (a limit,
+not a duration or Gn guarantee). Exact lifetime: <N> seconds.
+Bounds: escrow <min>–<max> FLOP · model <auto|slug> · tokens 1024
 Topic: <topic>
 Prompt: <the exact prompt>
 Confirmation expires in 90 seconds. Stop prevents NEW openings only.
@@ -375,6 +445,21 @@ Confirmation expires in 90 seconds. Stop prevents NEW openings only.
 Note what this does: it states the **full escrow may be paid**, it states **no automatic replay**,
 it distinguishes a token **limit** from a guarantee, and it states that **stop is not a cancel**.
 Expiry plus a settings-equality check means a stale confirmation cannot fire against changed settings.
+
+**A confirmation binds the parameters, not one miner.** It fixes the job parameters — escrow cap,
+model, lifetime, prompt, token limit — and authorises the polling loop to **substitute candidates
+inside those bounds**. A consumed or expired offer means **rediscover, not re-ask**. Only a change
+to the parameters themselves needs a new confirmation. Asking the human to approve a different
+miner is the opposite of the polling method in §7 and must not happen.
+
+Worked example:
+
+```
+human confirms: escrow 0.1–2 FLOP, model auto, lifetime 1200 s, 1024 tokens, prompt P
+loop: offer A (miner 1) -> fire_once -> retry (offer consumed before broadcast; nothing sent)
+loop: continue inside the same parameters -> offer B (miner 4) -> fire_once -> settled
+human was not asked again. The parameters never changed.
+```
 
 ---
 
@@ -463,7 +548,7 @@ those are hints, not facts, and acting on them is how you get matched to a miner
 |---|---|
 | `minEscrow` in range | outside your configured `[min, max]` |
 | `minerSignature` present | unsigned — no recourse in a dispute |
-| model slug matches | different slug than the one you requested |
+| model slug matches | a **pinned** slug or hash was requested and the offer's slug differs. Under `model: auto` this row is satisfied by any slug that passes the registry gate (§4.5) — `auto` relaxes the *selection*, never the gate |
 | endpoint is `https://` | non-TLS endpoint |
 | `offer.forward` absent | forwarded offer, not the miner's own commitment |
 | nonce not consumed | `miner:nonce` already accepted at finality |
