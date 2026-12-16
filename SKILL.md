@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.9.0
+version: 1.10.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -500,10 +500,19 @@ Three consequences:
   sections, a terser template), run one job, compare `gN` and answer quality against the preset
   row. Do not raise the token limit to "get more value" — it raises `gN` and nothing else.
 
-The reference bot ships this prompt in `analysis-prompts.json` (`version`, `maxTokens: 1024`,
-`template`, six topics) and selects it in `analysis-prompts.mjs`. That catalog is the natural place
-for the preset: version the prompt, store the measured `gN` per model beside it, and have the bot
-choose prompt, token limit and escrow floor together.
+The reference bot implements this. `analysis-prompts.json` carries the prompt (`version`,
+`maxTokens: 1024`, `template`, six topics) **and** a `modelPresets` map — slug → the highest
+`aggregateGn` this wallet has actually settled at. `fire.mjs` reads the preset **before** the
+opening is signed, prices the worst-case turn (`basePerTurn + pricePerGn · presetMaxGn` at the
+model's current market price) and refuses with `TARIFF_EXCEEDS_ESCROW` when it cannot fit the
+escrow. After every settlement the bot raises that model's entry to the new `aggregateGn`
+(`tariff-ledger.json`) and never lowers it, so the preset stays the worst case the wallet has
+really paid for.
+
+- **Refuse before you sign, not after.** `Turn tariff exceeds escrow` is thrown *after* the channel
+  is open, when the opening fee is already gone. The bot applies the preset check first, so an
+  unfundable turn costs nothing. Unknown slugs and `model: auto` have no preset and still fall back
+  to the post-open check — size those escrows for the most expensive model you allow.
 
 ### 5.1 Escrow range
 
@@ -1148,6 +1157,7 @@ Copy this into the top of your spending loop.
 - [ ] Free balance covers escrow + opening fee + settlement fee + margin (§4.2), re-quoted immediately before each opening
 - [ ] Model resolved to a **hash**, precision read from the registry
 - [ ] Model preset recorded: slug + hash, metering family, prompt version, token limit, measured max `gN`, escrow floor — re-measured after any prompt or model change (§5.0b)
+- [ ] Preset's worst-case turn priced against the escrow **before** signing; refused (`TARIFF_EXCEEDS_ESCROW`, nothing spent) if it cannot fit (§5.0b)
 - [ ] Signed offer found; empty result treated as "no offer", not an error
 - [ ] Offer validated: genesis, identity, signature, expiry, exact lifetime, min escrow, nonce unused
 - [ ] Revalidated expiry and nonce **immediately** before signing
