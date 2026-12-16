@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.6.2
+version: 1.6.3
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -77,9 +77,12 @@ Each one exists because the alternative loses funds.
     If two processes can sign from the same account, you have an uncoordinated spender. Enforce a
     lock before any transaction-capable process starts.
 
-12. **Recovery is explicit, bounded, and confirmed — never automatic.**
-    Recovering a timed-out channel requires a fresh, single-use confirmation bound to the
-    channel id, amount, state, and genesis. Automating recovery is automating a second spend.
+12. **Recovery is explicit, bounded, affordable, and confirmed — never automatic.**
+    Recovering a timed-out channel (`computeChannel.timeout`) requires a fresh, single-use
+    confirmation bound to the channel id, amount, state, and genesis. Automating recovery is
+    automating a second spend — and at a high fee multiplier that second spend can exceed the
+    escrow it refunds. Quote the recovery fee before confirming; if it is at or above the refund,
+    watch the multiplier and wait instead (§8.2).
 
 13. **A fee-multiplier refusal stops and reports. It never waits silently, and it never raises
     itself.**
@@ -506,11 +509,17 @@ to **stop and ask**, presenting the options with their consequences:
 ```
 Chain fee multiplier 97x exceeds your ceiling 50x.
 Nothing was signed. Nothing was spent. Escrow untouched.
+Estimated opening fee at 97x: ~1.9 FLOP. Estimated recovery fee: ~1.1 FLOP.
 
-  a) Raise ceiling to 100x and continue    -> opening fee ~2x higher; escrow unchanged
-  b) Keep 50x and stop                     -> spend nothing; try again later
-  c) Stop this campaign                    -> spend nothing
+  1 — stop for now (recommended)   -> spend nothing; re-check when you say
+  2 — raise ceiling to 100x        -> opening ~<f> FLOP + recovery ~<r> FLOP if a
+                                      channel stalls; escrow unchanged
+  3 — cancel this campaign         -> spend nothing
+Reply with one number.
 ```
+
+Both fee estimates are shown **in FLOP** because both scale with the multiplier: a ceiling chosen on
+the opening fee alone can authorise a recovery that costs more than the escrow (§8.2a).
 
 Three prohibitions:
 
@@ -553,15 +562,26 @@ Expiry plus a settings-equality check means a stale confirmation cannot fire aga
 
 **Never ask "shall I proceed?"** That question has no answer that records a decision: "yes" does
 not say which bounds were seen, and a distracted human can agree to anything. Every decision
-point — the opening confirmation, a fee-ceiling refusal (§5.3), recovery versus refund (§6), an
+point — the opening confirmation, a fee-ceiling refusal (§5.3), recovery versus refund (§8.2), an
 unknown outcome — is presented as a short numbered list of concrete options, each with its
 consequence, one marked as the default you recommend. The human answers with a single number.
 
 ```
 Decision: fee multiplier 94x exceeds the 50x ceiling. Nothing signed, nothing spent.
   1 — stop for now (recommended); no spend, re-check multiplier when you say
-  2 — raise ceiling to <n>x for this campaign; next opening costs ~<fee> FLOP
+  2 — raise ceiling to <n>x for this campaign; opening ~<f> FLOP, recovery if needed ~<r> FLOP
   3 — cancel the campaign
+Reply with one number.
+```
+
+A **recovery decision** uses the same shape, with the quoted fee and the refund in the line itself:
+
+```
+Decision: channel <id> timed out. Escrow 0.5 FLOP waiting for refund.
+Current multiplier 81x -> timeout fee ~1.09 FLOP, more than the refund. Nothing called.
+  1 — watch and call timeout once when the fee is <= 0.4 FLOP, then report (recommended)
+  2 — watch and report only, do not call
+  3 — abandon the escrow, stop
 Reply with one number.
 ```
 
@@ -796,22 +816,73 @@ needs a human or a reconciliation step to continue, that is the loop working cor
 | Fee estimate above ceiling | **Pre-submission skip** | Wait for better conditions; nothing broadcast |
 | Broadcast sent, result unknown | **Unknown outcome** | **Stop.** Inspect finalized events. Do not retry. |
 | Channel open, inference uncertain | **Unknown outcome** | **Stop.** Reconcile the channel read-only. |
-| Open channel, no settlement | **Recoverable** | Explicit recovery path (§8.2) |
+| Open channel, no settlement | **Recoverable — if the fee is below the refund** | Price the `timeout` fee first (§8.2). Net-positive → explicit recovery. Fee ≥ refund → watch-and-wait. |
 | Verified output, settled | **Success** | Archive; drain or continue |
 
 The dividing line is **whether a transaction may have been broadcast**. Above the line, retry is
 free. Below it, retry is a possible double-spend.
 
-### 8.2 Recovery is a second spend
+### 8.2 Recovery is a second spend — and it can cost more than the refund
 
-If an opening timed out, the channel may exist with escrow locked. Recovery:
+If an opening timed out, the channel may exist with escrow locked. Recovery is the
+`computeChannel.timeout(channelId)` transaction, which emits `TimedOutRefunded { channelId, refunded }`.
+It pays the same congestion fee as any other transaction. Recovery:
 
 - is **read-only first** — reconcile the channel against finalized state before doing anything,
+- is **priced before it is confirmed** (§8.2a) — the fee is a number you show the human, not a
+  surprise on the receipt,
 - requires a **fresh, single-use confirmation** bound to the channel, amount, state and genesis,
 - is **never automatic**, and never triggered by a timeout alone.
 
 Do not "clear the lock" or delete a journal to silence a warning. That is precisely how escrow is
 lost. Investigate finalized chain events first.
+
+#### 8.2a Price the refund before you promise to recover it
+
+At a high multiplier the recovery fee can exceed the escrow it unlocks **and** the balance that
+would have to pay for it. Then the call is not a recovery — it is a larger loss, or simply
+unpayable.
+
+Observed on testnet: a 0.5 FLOP escrow sat timed out at an **~81×** multiplier. The estimated
+`computeChannel.timeout` fee was **~1.09 FLOP** — more than the whole refund (≤ 0.5 FLOP) and more
+than the wallet's remaining **0.55 FLOP**. The opening fee alone had already cost **~0.95 FLOP** on
+a 0.5 FLOP escrow. Calling timeout would have spent more than it returned, and could not have been
+submitted at all.
+
+Before confirming recovery, get three numbers:
+
+1. **Estimated recovery fee** — `paymentInfo` for the `timeout` call at the current multiplier,
+   same signer, nonce, mortal era and zero tip you would submit (§5.3). An unavailable, invalid or
+   timed-out quote is a **refusal**, never a byte-length guess.
+2. **Refund** — the escrow you get back (`refunded` in `TimedOutRefunded`; ≤ the escrowed amount).
+3. **Free balance** — what is actually available to pay the fee (§4.2).
+
+Then decide by the comparison, not by hope:
+
+| Condition | Meaning | Move |
+|---|---|---|
+| fee **safely below** refund **and** fee ≤ balance | net recovery **> 0** | Offer recovery now as numbered options (§5.4) |
+| fee **≥ refund** | recovery **loses money** | **Watch-and-wait** — do not call |
+| fee **> free balance** | recovery **cannot be paid** | Top up or watch-and-wait; never raid another budget |
+| fee < refund but margin is thin | recovery is near-worthless | Say so honestly in the options; waiting is usually better |
+
+**Watch-and-wait is a bounded, reported wait — not a silent one.** Poll
+`transactionPayment.nextFeeMultiplier` on the same bounded backoff as §5.3 (5 s doubling, capped at
+5 minutes) and re-estimate the fee. Report the multiplier, the estimated fee and the threshold on
+each pass. The live test's rule of thumb: **call timeout only when the estimated fee is ≤ 0.4 FLOP
+on a 0.5 FLOP escrow** — i.e. when at least ~20% of the escrow survives the fee. Keep a margin,
+because the chain can move the multiplier between quote and inclusion (§5.3, honest limitation).
+
+**Pre-authorise the threshold, don't automate the call.** The single-use confirmation can be given
+as "call timeout **once**, only if the estimated fee ≤ `<threshold>`" — bounded by channel id,
+amount, state, genesis and a fee ceiling. That is still one confirmed, one-shot spend. What it is
+not: a standing instruction to recover whenever a channel looks dead, or a re-ask on every poll.
+
+**Budget rule, reinforced.** At high multipliers, opening **and** recovery fees can exceed escrow
+several times over: ~0.95 + ~1.09 FLOP on a 0.5 FLOP escrow. So the fee-ceiling decision (§5.3) must
+show **both** estimates **in FLOP** — expected opening fee and expected recovery fee — not just a
+multiplier. A ceiling chosen on the opening fee alone can authorise a recovery that costs more than
+the escrow.
 
 ### 8.3 Read-only inspection tools
 
@@ -933,6 +1004,9 @@ Copy this into the top of your spending loop.
 **On anything unexpected**
 
 - [ ] Classify: pre-submission (retry safe) vs. may-have-broadcast (STOP)
+- [ ] Before any recovery: `timeout` fee quoted via `paymentInfo`, compared with refund **and** free balance
+- [ ] Recovery fee ≥ refund or > balance → watch-and-wait; threshold pre-authorised, call timeout **once**
+- [ ] Fee-ceiling decision showed opening **and** recovery estimates in FLOP, not just a multiplier
 - [ ] `durable direct sessions require via=force` → remove `onPrepared`; never "fix" it with `via: "force"`
 - [ ] If unknown: stop, reconcile read-only against finalized state, do not retry
 - [ ] If the work is wrong: challenge, do not settle
@@ -956,6 +1030,11 @@ recovery fee. Size `--fund-flop` accordingly: it is the ceiling on everything.
 **The fee term is not constant.** Fees scale with the chain multiplier, so the same job costs
 meaningfully more at 97× than at 10×. That is why the multiplier ceiling is a budget parameter and
 not just a guard: raising it changes what a job costs, while leaving the escrow line untouched.
+
+**A recovery fee can exceed the line it is recovering.** At ~81× the `computeChannel.timeout` fee
+was estimated at ~1.09 FLOP against a 0.5 FLOP escrow, on a wallet holding 0.55 FLOP. Budget the
+recovery line at the same multiplier as the opening — and if it prices above the refund, the
+correct spend is **none**; wait for the multiplier (§8.2a).
 
 ---
 
