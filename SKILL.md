@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.6.3
+version: 1.7.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -98,6 +98,13 @@ Each one exists because the alternative loses funds.
     `via: "force"`, which skips offer discovery and locks escrow with no matched counterparty.
     (`onVerified` is allowed on the offer path and is the right hook for persisting the verified
     output before the settlement ACK — see §6.)
+
+15. **A new round never starts on top of an unrecovered one.**
+    Only a `settled` round counts toward `job_count` and hands control back to the loop. A round
+    that ends `opened`, `unknown` or refundable exits to an explicit human decision — recover the
+    escrow first, then another round or stop. Never let a second round silently stack on a
+    first channel whose escrow is still locked; two channels at risk is twice the exposure, not
+    twice the chance (§7.8).
 
 ---
 
@@ -765,11 +772,13 @@ Never call the adapter before step 1 completes and is durably written.
 |---|---|---|
 | `retry` | Definitive pre-submission rejection — expired, consumed nonce, bad signature, model mismatch | **Continue.** Nothing broadcast. Mark the candidate consumed, move on. |
 | `fee_stop` | Multiplier or absolute estimate above ceiling. Nothing signed, nothing spent | **Pause and report.** Not a permanent failure and not an open-ended wait — see §5.3. Resumes on the human's answer, or on a bounded backoff that must reach a cap and then ask. |
-| `settled` | Verified output **and** settlement reached | **Count it.** `settled += 1`. If `settled < job_count`, loop for the next job; otherwise **stop.** Success. Archive and report. |
-| `opened` | Channel open, inference or settlement unconfirmed | **Stop.** Opening is not success. Reconcile first. |
-| `unknown` | A transaction may have been broadcast, result uncertain | **Stop hard.** Inspect finalized state. Never retry. |
+| `settled` | Verified output **and** settlement reached | **Count it.** `settled += 1`. If `settled < job_count`, loop for the next job; otherwise **stop** and open the end-of-round decision (§7.8). Success. Archive and report. |
+| `opened` | Channel open, inference or settlement unconfirmed | **Stop.** Opening is not success. Reconcile first, then §7.8. |
+| `unknown` | A transaction may have been broadcast, result uncertain | **Stop hard.** Inspect finalized state. Never retry. Then §7.8 — reconciliation only, no new round. |
 
 Only `retry` returns control to the loop silently. `fee_stop` returns control to the **human**.
+`opened`, `unknown` and every refundable end state also return control to the human (§7.8) — the
+loop does not arm another round from a round that did not settle.
 
 ### 7.5 A timeout is an unknown outcome
 
@@ -804,6 +813,68 @@ needs a human or a reconciliation step to continue, that is the loop working cor
 - Resume paid work after a restart (restarts never resume and never replay inference)
 - Report success on `opened`
 
+### 7.8 Every round ends at a decision — recover first, then another round or stop
+
+A round is one opening and whatever followed it. Between rounds the loop does not simply iterate:
+the next spend is a **human decision**. Only `settled` increments `job_count` and hands control
+back to the loop; every other end state — `opened`, `unknown`, refundable now, refundable later —
+exits at this section.
+
+**Default ordering: recover the escrow before another round.** Never let a second round silently
+stack on a first channel whose escrow is still locked. Two channels at risk is not twice the chance
+of success; it is twice the exposure with half the information. The single exception is explicit:
+the human chooses to fund the next round **separately** while recovery watches (§8.2a).
+
+Report the end state first, then offer numbered options (§5.4 — three at most, one recommended):
+
+| End state | Report first | Options (default first) |
+|---|---|---|
+| **Channel settled** | What settled, amount paid (escrow), fees, voucher / Gn if returned, remaining balance | 1 another round, same parameters · 2 another round, adjusted parameters (new confirmation) · 3 stop |
+| **Refund can happen now** — timeout eligible, fee safely below the refund and ≤ balance (§8.2a) | Refund, quoted `timeout` fee, balance after; what the round cost in total | 1 recover now, then another round · 2 recover and stop · 3 skip recovery and stop |
+| **Refund cannot happen now** — not yet eligible, or fee ≥ refund | Why: not eligible yet, or fee vs refund at the current multiplier; the threshold being watched | 1 watch, recover, then another round or stop (recommended) · 2 start another round now from separate funds while recovery watches · 3 abandon the escrow and stop |
+| **Outcome unknown** | What is unresolved, what reconciliation will read, that nothing was called | 1 reconcile at finality and report (recommended) · 2 keep watching the channel and report on change · 3 stop the campaign — leave the channel to the miner or timeout |
+
+**No new round while the state is unknown.** Until reconciliation resolves the channel, the only
+options are reconcile-and-report paths. "Another round" does not appear in the unknown branch
+because its funds may be the same funds.
+
+Worked blocks — copy this shape:
+
+```
+Decision: round 1 settled. Escrow 0.5 FLOP paid, fees 0.02 FLOP, voucher 0.48 FLOP.
+Balance 4.42 FLOP.
+  1 — another round with the same eight parameters (recommended)
+  2 — another round with adjusted parameters — new confirmation
+  3 — stop the campaign
+Reply with one number.
+```
+
+```
+Decision: round 1 ended without settlement. Channel <id> timed out; escrow 0.5 FLOP waiting.
+Timeout fee now ~0.31 FLOP (threshold 0.4) — net recovery ~0.19 FLOP.
+  1 — recover the escrow now, then another round (recommended)
+  2 — recover now and stop
+  3 — skip recovery and stop; the escrow stays locked
+Reply with one number.
+```
+
+```
+Decision: round 1 open outcome unknown for channel <id>. No new spend until finality resolves it.
+  1 — reconcile at finality and report (recommended)
+  2 — keep watching the channel; report on change
+  3 — stop the campaign; leave the channel to the miner or timeout
+Reply with one number.
+```
+
+**Continuing past `job_count` is a new confirmation.** Once a settled round satisfies the
+confirmed count, "one more round" is an extension the human grants: the same eight parameters are
+re-confirmed as a block, not inherited as a standing instruction. Any change to the eight needs a
+new confirmation anyway (§5.0, §5.4).
+
+**A round that did not settle is not "finished" — it is an open liability.** It does not count
+toward `job_count`, it does not justify a replacement round by itself, and it stays in the report
+until its escrow is refunded or abandoned by explicit choice.
+
 ---
 
 ## 8. When something goes wrong
@@ -816,8 +887,8 @@ needs a human or a reconciliation step to continue, that is the loop working cor
 | Fee estimate above ceiling | **Pre-submission skip** | Wait for better conditions; nothing broadcast |
 | Broadcast sent, result unknown | **Unknown outcome** | **Stop.** Inspect finalized events. Do not retry. |
 | Channel open, inference uncertain | **Unknown outcome** | **Stop.** Reconcile the channel read-only. |
-| Open channel, no settlement | **Recoverable — if the fee is below the refund** | Price the `timeout` fee first (§8.2). Net-positive → explicit recovery. Fee ≥ refund → watch-and-wait. |
-| Verified output, settled | **Success** | Archive; drain or continue |
+| Open channel, no settlement | **Recoverable — if the fee is below the refund** | Price the `timeout` fee first (§8.2). Net-positive → explicit recovery, then the §7.8 decision. Fee ≥ refund → watch-and-wait, then §7.8. |
+| Verified output, settled | **Success** | Archive; end-of-round decision (§7.8) |
 
 The dividing line is **whether a transaction may have been broadcast**. Above the line, retry is
 free. Below it, retry is a possible double-spend.
@@ -1000,6 +1071,9 @@ Copy this into the top of your spending loop.
 - [ ] Outcome classified: only `retry` continues; `opened`, `settled`, `unknown` stop the loop
 - [ ] Timeout treated as `unknown`, never as "nothing happened"
 - [ ] Failed candidate marked consumed so it is not re-attempted forever
+- [ ] Every round ended at a decision branched by end state — settled / refundable now / refundable later / unknown — never an automatic next round
+- [ ] Only `settled` counted toward `job_count`; an unsettled round's escrow recovered, or explicitly abandoned, before another round
+- [ ] Another round chosen by the human; continuing past `job_count` treated as a new confirmation
 
 **On anything unexpected**
 
@@ -1035,6 +1109,9 @@ not just a guard: raising it changes what a job costs, while leaving the escrow 
 was estimated at ~1.09 FLOP against a 0.5 FLOP escrow, on a wallet holding 0.55 FLOP. Budget the
 recovery line at the same multiplier as the opening — and if it prices above the refund, the
 correct spend is **none**; wait for the multiplier (§8.2a).
+
+**Do not stack rounds.** An unrecovered channel plus a fresh round is two escrows exposed at once.
+Recover first, or have the human say explicitly that the next round is funded separately (§7.8).
 
 ---
 
