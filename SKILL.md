@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.8.0
+version: 1.9.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -112,6 +112,13 @@ Each one exists because the alternative loses funds.
     0.2 FLOP channel, was charged 0.4603 FLOP in fees, failed, and left 0.0902 FLOP in a wallet
     that had passed an escrow-only check. An escrow that fits a balance that cannot pay its own
     fees is a locked channel, not a job (§4.2).
+
+17. **The token limit is not the price — measure `gN` per model.**
+    `gN` is measured in the enclave from prompt + generated tokens and the model architecture, so
+    the same 1,024-token answer costs a different amount on a different model. Our own runs peak at
+    **36,000 gN** on a strong model with the shipped prompt. Set the escrow floor from the measured
+    `gN` (from the receipt), re-measure after any prompt or model change, and size a `model: auto`
+    floor for the most expensive allowed model — not for the average one (§5.0b).
 
 ---
 
@@ -382,7 +389,7 @@ forever and call it work.
 | **Model** | `auto` | `auto` = any model that passes the registry gate (status `Verified`, hash resolves). A slug or hash pins exactly one. |
 | **Lifetime** | `1200` s | Must cover inference **+** settlement tx **+** finality margin (§5.2). |
 | **Prompt** | *the lengthy-output prompt* | The task text. Use the shipped prompt in §5.0a — it is written to **force a long, structured answer** so the completion actually uses the token budget instead of returning three sentences. |
-| **Token limit** | `1024` | Upper bound on the completion. A limit, not a guarantee, and not a price. |
+| **Token limit** | `1024` | Upper bound on the completion. A limit, not a guarantee, and **not the price** — the meter is `gN`, which is model-dependent (§5.0b). |
 | **Fee ceiling** | `50`× | Pre-signing stop on the chain's fee multiplier (§5.3). Exceeding it stops and reports; it is **not** a wait-forever condition. |
 | **Job count** | `1` settled job | How many **settled** jobs before the campaign stops and reports. `1` is the default because a settled job is the only evidence the loop works end to end — do not queue five before you have seen one. |
 | **Polling window** | `30` min | How long discovery may run with **no** settlement before the loop stops and reports instead of polling on. An empty pass is normal; a silent hour is not. |
@@ -456,6 +463,47 @@ Three properties make it work:
 
 Rotate the topic between runs rather than re-sending an identical prompt — the same prompt across
 many channels looks like farming and gives you nothing new to read.
+
+### 5.0b The meter is gN, not tokens — pin a model preset and measure it
+
+The token limit is not the price. The price is `gN`, and `gN` is **not** tokens.
+
+Verified in the SDK: the miner enclave measures `gN` from the real token counts **and the model
+architecture** — `meteredReferenceGn(arch, promptTokens, generatedTokens)` — and never trusts a
+caller-supplied value (`miner-host.js`). The model's metering family therefore sets the rate: the
+same 1,024-token answer costs a different `gN` on a different model. Settlement is
+`payable(basePerTurn, turns, aggregateGn, pricePerGn)` — your escrow must cover that `gN`, not the
+token count.
+
+**What our own runs show.** With the §5.0a prompt and a 1,024-token limit, a strong model produced
+a measured maximum of **36,000 gN** — the highest observed so far, roughly 35 gN per generated
+token. That is the number to plan against, and it is a ceiling measured on one model, not a constant.
+
+So a **model preset** is a record, not a guess. Keep one row per model you allow:
+
+| Field | Why it is in the preset |
+|---|---|
+| Model slug + registry hash | What was actually measured; a hash, not a name (§4.3). |
+| Metering family | Sets the `gN` rate; the same tokens meter differently (§SDK `meteredReferenceGn`). |
+| Prompt version + token limit | `gN` is measured on prompt **+** generated tokens, so a prompt edit is a cost edit — re-measure after either changes. |
+| Measured max `gN` (receipt) | Read from `receipt.gN` / `aggregateGn`, not estimated from the token count. |
+| Escrow floor | `payable(basePerTurn, 1, measuredMaxGn, pricePerGn)` plus margin, and quoted at the current multiplier. |
+
+Three consequences:
+
+- **`model: auto` cannot have one escrow floor.** It can match any model in the set, so size the
+  floor for the most expensive preset you allow — or pin the model. An escrow sized from a cheap
+  model's `gN` fails on a good one with `Turn tariff exceeds escrow` after the channel is open.
+- **Prompt tokens are billed too.** A long context is paid on every turn; trimming it lowers `gN`
+  without touching answer quality. Quality per `gN` is the metric, not tokens per answer.
+- **Improving the prompt is a measurable loop.** Change one thing (shorter context, fewer demanded
+  sections, a terser template), run one job, compare `gN` and answer quality against the preset
+  row. Do not raise the token limit to "get more value" — it raises `gN` and nothing else.
+
+The reference bot ships this prompt in `analysis-prompts.json` (`version`, `maxTokens: 1024`,
+`template`, six topics) and selects it in `analysis-prompts.mjs`. That catalog is the natural place
+for the preset: version the prompt, store the measured `gN` per model beside it, and have the bot
+choose prompt, token limit and escrow floor together.
 
 ### 5.1 Escrow range
 
@@ -1099,6 +1147,7 @@ Copy this into the top of your spending loop.
 - [ ] Genesis verified, balance confirmed on the intended address
 - [ ] Free balance covers escrow + opening fee + settlement fee + margin (§4.2), re-quoted immediately before each opening
 - [ ] Model resolved to a **hash**, precision read from the registry
+- [ ] Model preset recorded: slug + hash, metering family, prompt version, token limit, measured max `gN`, escrow floor — re-measured after any prompt or model change (§5.0b)
 - [ ] Signed offer found; empty result treated as "no offer", not an error
 - [ ] Offer validated: genesis, identity, signature, expiry, exact lifetime, min escrow, nonce unused
 - [ ] Revalidated expiry and nonce **immediately** before signing
@@ -1152,6 +1201,12 @@ actual opening fee (estimate-admitted, not chain-capped; scales with the fee mul
 
 Not the top of your range. Not a partial escrow. The full escrow, plus fees, plus possibly a
 recovery fee. Size `--fund-flop` accordingly: it is the ceiling on everything.
+
+The escrow floor itself is driven by `gN`, not by `--max-tokens` (§5.0b). Settlement pays
+`payable(basePerTurn, turns, aggregateGn, pricePerGn)`, and `gN` is measured per model — 36,000 gN
+observed on one strong model at a 1,024-token limit. Sizing escrow from the token count underfunds
+a good model and lands in `Turn tariff exceeds escrow` after the channel is already open. Record the
+measured `gN` in the model preset and re-measure after any prompt or model change.
 
 **The fee term is not constant.** Fees scale with the chain multiplier, so the same job costs
 meaningfully more at 97× than at 10×. That is why the multiplier ceiling is a budget parameter and
