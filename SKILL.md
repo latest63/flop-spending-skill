@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.10.0
+version: 1.11.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -113,12 +113,14 @@ Each one exists because the alternative loses funds.
     that had passed an escrow-only check. An escrow that fits a balance that cannot pay its own
     fees is a locked channel, not a job (§4.2).
 
-17. **The token limit is not the price — measure `gN` per model.**
+17. **The token limit is not the price — measure `gN` per model, and floor the model as escrow grows.**
     `gN` is measured in the enclave from prompt + generated tokens and the model architecture, so
     the same 1,024-token answer costs a different amount on a different model. Our own runs peak at
     **36,000 gN** on a strong model with the shipped prompt. Set the escrow floor from the measured
-    `gN` (from the receipt), re-measure after any prompt or model change, and size a `model: auto`
-    floor for the most expensive allowed model — not for the average one (§5.0b).
+    `gN` (from the receipt) and re-measure after any prompt or model change (§5.0b). And because
+    `gN` scales with active parameters, use the **`tiered` model preset** — `auto` below 10 FLOP
+    escrow, a hard **14B+ floor at 10 FLOP and above** — so a large escrow is never matched to a
+    small model; **wait for an eligible miner** rather than firing below the floor (§5.0c).
 
 ---
 
@@ -386,7 +388,7 @@ forever and call it work.
 | Parameter | Default | Meaning |
 |---|---|---|
 | **Escrow range** | `0.1 – 2` FLOP | Per-job exposure. `min` filters offers; `max` is a hard ceiling, never a target. |
-| **Model** | `auto` | `auto` = any model that passes the registry gate (status `Verified`, hash resolves). A slug or hash pins exactly one. |
+| **Model** | `tiered` | The model **preset**. `auto`/`discovery` = any model passing the registry gate; `balanced` = 8B+; `large` = 14B+; `max` = 32B+; **`tiered` (default) = `auto` below 10 FLOP escrow, 14B+ at 10 FLOP and above**. A slug pins exactly one and drops the floor; `model_min_b`–`model_max_b` sets an explicit band. An unknown name throws rather than unguarding (§5.0c). |
 | **Lifetime** | `1200` s | Must cover inference **+** settlement tx **+** finality margin (§5.2). |
 | **Prompt** | *the lengthy-output prompt* | The task text. Use the shipped prompt in §5.0a — it is written to **force a long, structured answer** so the completion actually uses the token budget instead of returning three sentences. |
 | **Token limit** | `1024` | Upper bound on the completion. A limit, not a guarantee, and **not the price** — the meter is `gN`, which is model-dependent (§5.0b). |
@@ -399,7 +401,7 @@ Ask like this — one block, defaults visible, nothing hidden:
 ```
 Ready to run with:
   escrow        0.1 – 2 FLOP
-  model         auto
+  model         tiered         auto below 10 FLOP; 14B+ floor at 10 and above
   lifetime      1200 s
   prompt        <first line> … (lengthy-output prompt)
   tokens        1024
@@ -413,9 +415,10 @@ Reply with one:
   3 — cancel; nothing is spent
 ```
 
-`auto` model does **not** mean "accept anything". It means the model gate is the only model
-constraint: every candidate must still pass registry, precision and root/policy checks (§4.5, §8).
-It is a **selection policy, not a relaxation of the gates.**
+A preset is a **selection policy, not a relaxation of the gates.** `auto` does **not** mean "accept
+anything": every candidate must still pass registry, precision and root/policy checks (§4.5, §8).
+`tiered` adds one more selection rule on top — a minimum model size that rises to 14B once escrow
+reaches 10 FLOP (§5.0c).
 
 **What the reference bot actually exposes, and what it does not.** The bot has settings for
 escrow range, lifetime, model, poll interval (`1.0` s, bounds 0.5–60) and RPC mode — and **no
@@ -513,6 +516,64 @@ really paid for.
   is open, when the opening fee is already gone. The bot applies the preset check first, so an
   unfundable turn costs nothing. Unknown slugs and `model: auto` have no preset and still fall back
   to the post-open check — size those escrows for the most expensive model you allow.
+
+### 5.0c Model selection: presets, and the floor that protects a large escrow
+
+`gN` scales with the model's **active parameters**, so the same 1,024-token answer meters at
+roughly **8,700 `gN` on a 4B model, 17,500 on 8B, 30,600 on 14B and 70,000 on 32B** — our own run
+peaked at **36,000 `gN`** on a strong model. Escrow does **not** change that. A large escrow
+matched to a small model therefore pays large-model money for small-model work: that is the whole
+loss, and it is the failure this guard exists to stop.
+
+Two rules bound the choice:
+
+- **Below 10 FLOP escrow, `auto` is correct.** These are discovery/test jobs; the voucher cap is
+  low, so extra `gN` from a larger model is mostly wasted, smaller models are faster against the
+  turn deadline, and `auto` reveals which models actually have live offers and settle.
+- **At 10 FLOP escrow and above, apply a hard floor of 14B or larger.** Do not fire below the floor
+  to "get a job done" — **wait for an eligible miner**. Firing a 4B model into a 10-FLOP escrow is
+  the loss the floor prevents.
+
+Expose this as a **changeable preset, never a hard-coded slug**, so the operator never has to know
+model names:
+
+| Preset | Admits | Use when |
+|---|---|---|
+| `auto` / `discovery` | any model | test jobs; probing which models have live offers and settle |
+| `balanced` | 8B and larger | cheap answers, moderate quality |
+| `large` | 14B and larger | answers that need a real model |
+| `max` | 32B and larger | fewest miners, highest busy/deadline risk |
+| `tiered` **(default)** | `auto` below 10 FLOP escrow; **14B+ at 10 FLOP and above** | the safe default |
+| *exact slug* | that one slug only | deliberate override — **no floor**; operator takes responsibility |
+| *custom range* | `model_min_b` – `model_max_b` billions | an explicit allow-band |
+
+Operational rules:
+
+- **The floor is a selection filter, and it is re-checked at the last local gate.** An offer that
+  fails it is a **pre-submission skip** (`retry`) — nothing signed, nothing spent — exactly like a
+  consumed nonce. A stale journal or a bypassed discovery filter still cannot open it.
+- **An unknown preset name throws; it does not silently unguard.** A typo in the model setting is a
+  bug, and the failure mode of a silently ignored floor is the expensive one.
+- **A slug with no parseable size is rejected wherever a floor applies** (`tiered`, `balanced`,
+  `large`, `max`) and admitted only in `auto`/`discovery`.
+- **In `auto`, rank candidates by settle rate first and model size as the tie-breaker**, and log
+  model slug, output tokens and aggregate `gN` every round — so the data is not biased toward the
+  smallest miner with the best historical rate, and the floor can be tuned from real settlements.
+
+Two facts about the token budget that decide whether this pays off:
+
+- **`maxTokens` is a ceiling, not a guarantee.** `gN` follows **actual generated tokens**; asking
+  for a long answer the model gives short earns small `gN`, and unused allowance earns nothing.
+  Structure the prompt to force length (§5.0a) and size the escrow to the measured `gN` — never the
+  other way round.
+- **There is a fixed turn deadline.** 1,024 tokens on a slow or busy miner can hit the turn
+  deadline and earn nothing. On a slow miner, lower the token limit and accept less `gN`, pick a
+  faster miner/model, or split the work across turns/sessions. **Never raise `maxTokens` blindly.**
+
+The reference bot implements this (`model-presets.mjs`, `model_presets.py`): `settings.model` holds
+a preset name or one exact slug, `presetFloorB()` turns the preset + escrow into a minimum
+parameter count, and the same check runs in discovery (`bot.py`, `discovery.py`) and again in
+`fire.mjs` immediately before signing. An unrecognised setting throws rather than unguarding.
 
 ### 5.1 Escrow range
 
@@ -662,7 +723,7 @@ Confirm full paid job: within these bounds, one signed-offer opening → one inf
 verified output → cooperative settlement. The full selected escrow may be paid plus fees;
 no automatic replay after an uncertain dispatch/payment. Max output: 1024 tokens (a limit,
 not a duration or Gn guarantee). Exact lifetime: <N> seconds.
-Bounds: escrow <min>–<max> FLOP · model <auto|slug> · tokens 1024
+Bounds: escrow <min>–<max> FLOP · model <preset|slug> (<floor> floor at this escrow) · tokens 1024
 Topic: <topic>
 Prompt: <the exact prompt>
 Confirmation expires in 90 seconds. Stop prevents NEW openings only.
@@ -1158,6 +1219,7 @@ Copy this into the top of your spending loop.
 - [ ] Model resolved to a **hash**, precision read from the registry
 - [ ] Model preset recorded: slug + hash, metering family, prompt version, token limit, measured max `gN`, escrow floor — re-measured after any prompt or model change (§5.0b)
 - [ ] Preset's worst-case turn priced against the escrow **before** signing; refused (`TARIFF_EXCEEDS_ESCROW`, nothing spent) if it cannot fit (§5.0b)
+- [ ] **Model preset applied**: `tiered` (default) admits `auto` below 10 FLOP escrow and **14B+ at 10 FLOP and above**; a below-floor offer is a pre-submission skip, never a fire (§5.0c)
 - [ ] Signed offer found; empty result treated as "no offer", not an error
 - [ ] Offer validated: genesis, identity, signature, expiry, exact lifetime, min escrow, nonce unused
 - [ ] Revalidated expiry and nonce **immediately** before signing
@@ -1216,7 +1278,12 @@ The escrow floor itself is driven by `gN`, not by `--max-tokens` (§5.0b). Settl
 `payable(basePerTurn, turns, aggregateGn, pricePerGn)`, and `gN` is measured per model — 36,000 gN
 observed on one strong model at a 1,024-token limit. Sizing escrow from the token count underfunds
 a good model and lands in `Turn tariff exceeds escrow` after the channel is already open. Record the
-measured `gN` in the model preset and re-measure after any prompt or model change.
+measured `gN` in the model preset and re-measure after any prompt or model change (§5.0b).
+
+The same scaling is why the **model floor is a cost control, not a nicety**: a 4B model answers a
+1,024-token prompt for roughly a quarter of a 14B model's `gN`, so a large escrow on a small model
+spends large-model money on small-model work. The `tiered` preset holds `auto` below 10 FLOP escrow
+and floors the model at 14B at 10 FLOP and above (§5.0c).
 
 **The fee term is not constant.** Fees scale with the chain multiplier, so the same job costs
 meaningfully more at 97× than at 10×. That is why the multiplier ceiling is a budget parameter and
