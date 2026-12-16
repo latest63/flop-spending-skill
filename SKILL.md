@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.3.0
+version: 1.4.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -80,6 +80,13 @@ Each one exists because the alternative loses funds.
 12. **Recovery is explicit, bounded, and confirmed — never automatic.**
     Recovering a timed-out channel requires a fresh, single-use confirmation bound to the
     channel id, amount, state, and genesis. Automating recovery is automating a second spend.
+
+13. **A fee-multiplier refusal stops and reports. It never waits silently, and it never raises
+    itself.**
+    The chain multiplier is a congestion price that can sit at 90×+ for an entire session. Read it
+    before signing, compare it to a ceiling you set deliberately, and when it is above that ceiling
+    **stop and present the options**. Silently polling for it to fall is indistinguishable from a
+    hang; raising your own ceiling is a spend decision you are not authorised to make. See §5.3.
 
 ---
 
@@ -293,7 +300,7 @@ otherwise                 -> reject: "Model or endpoint mismatch"
 
 Three separate budgets. Set all three.
 
-### 5.0 Parameter intake — ask for these five values first
+### 5.0 Parameter intake — ask for these six values first
 
 After setup, **stop and collect the run parameters before you discover or open anything.** Do not
 invent them and do not silently inherit them from a previous session. Present them as a table with
@@ -306,16 +313,18 @@ the defaults pre-filled, so the human can accept the whole block with one word o
 | **Lifetime** | `1200` s | Must cover inference **+** settlement tx **+** finality margin (§5.2). |
 | **Prompt** | *the lengthy-output prompt* | The task text. Use the shipped prompt in §5.0a — it is written to **force a long, structured answer** so the completion actually uses the token budget instead of returning three sentences. |
 | **Token limit** | `1024` | Upper bound on the completion. A limit, not a guarantee, and not a price. |
+| **Fee ceiling** | `50`× | Pre-signing stop on the chain's fee multiplier (§5.3). Exceeding it stops and reports; it is **not** a wait-forever condition. |
 
 Ask like this — one block, defaults visible, nothing hidden:
 
 ```
 Ready to run with:
-  escrow    0.1 – 2 FLOP
-  model     auto
-  lifetime  1200 s
-  prompt    <first line> … (lengthy-output prompt)
-  tokens    1024
+  escrow      0.1 – 2 FLOP
+  model       auto
+  lifetime    1200 s
+  prompt      <first line> … (lengthy-output prompt)
+  tokens      1024
+  fee ceiling 50x
 Confirm or change any line.
 ```
 
@@ -323,8 +332,8 @@ Confirm or change any line.
 constraint: every candidate must still pass registry, precision and root/policy checks (§4.5, §8).
 It is a **selection policy, not a relaxation of the gates.**
 
-Once confirmed, these five values are **fixed for the whole campaign**. The loop may substitute
-miners freely inside them (§5.4, §7). Only a change to one of these five needs a new confirmation.
+Once confirmed, these six values are **fixed for the whole campaign**. The loop may substitute
+miners freely inside them (§5.4, §7). Only a change to one of these six needs a new confirmation.
 
 ### 5.0a The lengthy-output prompt
 
@@ -405,11 +414,33 @@ If it does not, do not open — pick a different offer.
 
 ### 5.3 Fee admission
 
-Estimate the **actual opening transaction** — using the public signer address and the same nonce,
-mortal era, and zero tip you intend to submit — then refuse anything above your budget.
+Two checks, in this order, both **before** the opening transaction is signed.
 
-Reference policy from the production bot: **1.5 FLOP estimated opening fee**, separate from escrow,
-with a bot-local multiplier ceiling of **150×** against a baseline estimate.
+**1. The multiplier stop.** Read `transactionPayment.nextFeeMultiplier` — a `FixedU128` where
+`1e18` = `1x` — and compare it against your configured ceiling. This is the single most common
+reason a correctly written loop stops making progress on testnet: the multiplier is a *congestion
+price*, and it sat at **86–97×** for an entire observed test session. An agent that treats that as
+a temporary blip and waits will wait a very long time; an agent that ignores the ceiling fires into
+a refusal and learns nothing.
+
+Ceilings that actually exist, and which one binds:
+
+| Ceiling | Value | Where it comes from |
+|---|---|---|
+| SDK default | **50×** | `defaultMaxFeeMultiplierRaw` — what you get if you configure nothing |
+| SDK default on pre-1.4.0 runtimes | **5000×** | older runtimes have no multiplier cap; testnet hit 1973× once |
+| Runtime cap | **100×** | chain-side, first enforced at spec version `1_014_049` |
+| Bot-local | **150×** | this bot's override, plus a separate **1.5 FLOP** absolute estimate cap |
+
+> **Read the interaction, not just the number.** On a runtime at or above `1_014_049` the chain
+> itself caps the multiplier at 100×, so a 150× client ceiling **cannot fire** — the binding
+> constraint becomes the 1.5 FLOP absolute estimate cap instead. A ceiling above the runtime cap is
+> not "safer"; it is inert. If you want the multiplier to be your stop, set it **below 100×**.
+
+**2. The absolute estimate.** Estimate the actual opening transaction — using the public signer
+address and the same nonce, mortal era, and zero tip you intend to submit — then refuse anything
+above your budget. Reference policy from the production bot: **1.5 FLOP estimated opening fee**,
+separate from escrow.
 
 Rules that make fee admission trustworthy:
 
@@ -420,6 +451,48 @@ Rules that make fee admission trustworthy:
   opening transaction must not.
 - **Report a fee refusal as a pre-submission skip**, not as an unknown broadcast needing
   reconciliation. Nothing was broadcast.
+- **Bound the read.** A multiplier read that hangs is a refusal, not a licence to proceed. The bot
+  uses a 12-second deadline on both the multiplier read and the `paymentInfo` estimate.
+- **Never disable the check.** `maxFeeMultiplierRaw: 0` turns the guard off entirely. That is not a
+  configuration option to recommend to anyone.
+
+#### When the multiplier exceeds the ceiling: stop, report, offer
+
+A multiplier refusal is a **definitive pre-submission rejection for that attempt** — nothing was
+signed, nothing was spent. It is *not* permission to keep polling forever, and it is *not*
+permission to raise your own ceiling. Both of those are how an agent burns a session doing nothing.
+
+The bot's actual behaviour, and the shape you should copy: it classifies the refusal as a fee-policy
+failure, applies a **bounded backoff** (5 s doubling, hard-capped at **5 minutes**) rather than
+hammering, and reports to the human with the current multiplier and ceiling on every attempt. It is
+never silent — a cooldown with no message is indistinguishable from a hang.
+
+**The backoff is not the answer, though.** Once the backoff has reached its 5-minute cap and the
+multiplier is *still* above the ceiling, continuing to retry is just a slow no-op. That is the point
+to **stop and ask**, presenting the options with their consequences:
+
+```
+Chain fee multiplier 97x exceeds your ceiling 50x.
+Nothing was signed. Nothing was spent. Escrow untouched.
+
+  a) Raise ceiling to 100x and continue    -> opening fee ~2x higher; escrow unchanged
+  b) Keep 50x and stop                     -> spend nothing; try again later
+  c) Stop this campaign                    -> spend nothing
+```
+
+Three prohibitions:
+
+- **Do not silently poll-wait** for the multiplier to fall. Report the number and let the human
+  decide; a wait with no report looks identical to a hang.
+- **Do not raise the ceiling yourself.** Raising it is a spend decision. Escrow does not change,
+  but opening and settlement fees do.
+- **Do not re-ask on every pass.** Once the human answers, that answer holds for the campaign
+  exactly like the other parameters (§5.4).
+
+**Implementation note.** The ceiling is the SDK's `maxFeeMultiplierRaw` option on direct and long
+sessions. The CLI's `session run` does not expose raising it, so a raised-ceiling run has to go
+through the SDK with the same job parameters and the same gates — do not reach for the SDK as a way
+to skip checks, only as a way to pass a different ceiling.
 
 > **Honest limitation.** Fee admission is a **client-side estimate limit, not a chain-enforced
 > maximum**. The chain can change its fee multiplier between quotation and inclusion. Actual charges
@@ -574,12 +647,13 @@ Never call the adapter before step 1 completes and is durably written.
 
 | Outcome | Meaning | Loop action |
 |---|---|---|
-| `retry` | Definitive pre-submission rejection — expired, consumed nonce, fee above ceiling, bad signature | **Continue.** Nothing broadcast. Mark the candidate consumed, move on. |
+| `retry` | Definitive pre-submission rejection — expired, consumed nonce, bad signature, model mismatch | **Continue.** Nothing broadcast. Mark the candidate consumed, move on. |
+| `fee_stop` | Multiplier or absolute estimate above ceiling. Nothing signed, nothing spent | **Pause and report.** Not a permanent failure and not an open-ended wait — see §5.3. Resumes on the human's answer, or on a bounded backoff that must reach a cap and then ask. |
 | `settled` | Verified output **and** settlement reached | **Stop.** Success. Archive and end the run. |
 | `opened` | Channel open, inference or settlement unconfirmed | **Stop.** Opening is not success. Reconcile first. |
 | `unknown` | A transaction may have been broadcast, result uncertain | **Stop hard.** Inspect finalized state. Never retry. |
 
-Only `retry` returns control to the loop.
+Only `retry` returns control to the loop silently. `fee_stop` returns control to the **human**.
 
 ### 7.5 A timeout is an unknown outcome
 
@@ -599,7 +673,9 @@ needs a human or a reconciliation step to continue, that is the loop working cor
 - **Prefer distinct endpoint families** so a single provider outage does not blind you.
 - **Rotate local candidates** after definitive failures without issuing another discovery request.
 - **Cadence:** a normal interval of ~1s (bounds 0.5–60s). A fee-policy failure gets a bounded,
-  growing cooldown instead — minutes, not milliseconds. That is budget protection, not slowness.
+  growing cooldown instead — **5 s doubling to a hard 5-minute cap** — and every attempt reports.
+  The cooldown is budget protection, not slowness; but it is **not** a substitute for asking the
+  human (§5.3). At the cap with the multiplier still above the ceiling, stop and present options.
 - **Consume on failure:** a candidate that definitively failed is marked consumed so the loop does
   not re-attempt it forever. A consumed nonce is permanently suppressed.
 
@@ -722,7 +798,8 @@ Copy this into the top of your spending loop.
 - [ ] Created the agent key with `--fund-flop` set to the total you are willing to lose
 - [ ] Set `--cap-flop`, `--daily-flop`, `--tx-flop`, `--ttl-hours`
 - [ ] Delegate seed in the OS secret store, not a file in the repo
-- [ ] Escrow min/max, exact lifetime, and fee ceiling all configured
+- [ ] Escrow min/max, exact lifetime, **fee-multiplier ceiling**, and absolute fee cap all configured
+- [ ] Fee ceiling set **below** the runtime cap (100×) if you want it to be the binding stop
 - [ ] A lock exists so two processes cannot sign from one account
 - [ ] A journal path exists and is written *before* broadcast
 
@@ -735,7 +812,8 @@ Copy this into the top of your spending loop.
 - [ ] Offer validated: genesis, identity, signature, expiry, exact lifetime, min escrow, nonce unused
 - [ ] Revalidated expiry and nonce **immediately** before signing
 - [ ] Model string signed in the offer's exact canonical case
-- [ ] Fee estimated on the real transaction; refused if unavailable or above ceiling
+- [ ] `nextFeeMultiplier` read and compared to the ceiling **before** firing; refusal reported, not waited on
+- [ ] Fee estimated on the real transaction; refused if unavailable or above the absolute cap
 - [ ] Full commitment shown and explicitly confirmed (full escrow may be paid; no auto-replay)
 - [ ] `--via offer` used; `force` only with eyes open
 - [ ] Output verified, answer persisted, settlement requested
@@ -765,13 +843,17 @@ Copy this into the top of your spending loop.
 For a single successful job, the maximum you can lose is:
 
 ```
-actual opening fee (estimate-admitted, not chain-capped)
+actual opening fee (estimate-admitted, not chain-capped; scales with the fee multiplier)
 + full escrow                       (cooperative close pays the miner all of it)
 + any recovery fee                  (only if recovery is needed)
 ```
 
 Not the top of your range. Not a partial escrow. The full escrow, plus fees, plus possibly a
 recovery fee. Size `--fund-flop` accordingly: it is the ceiling on everything.
+
+**The fee term is not constant.** Fees scale with the chain multiplier, so the same job costs
+meaningfully more at 97× than at 10×. That is why the multiplier ceiling is a budget parameter and
+not just a guard: raising it changes what a job costs, while leaving the escrow line untouched.
 
 ---
 
