@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.4.0
+version: 1.5.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -300,11 +300,15 @@ otherwise                 -> reject: "Model or endpoint mismatch"
 
 Three separate budgets. Set all three.
 
-### 5.0 Parameter intake — ask for these six values first
+### 5.0 Parameter intake — ask for these eight values first
 
 After setup, **stop and collect the run parameters before you discover or open anything.** Do not
 invent them and do not silently inherit them from a previous session. Present them as a table with
 the defaults pre-filled, so the human can accept the whole block with one word or change one line.
+
+The first six bound **one job**. The last two bound **the campaign** — how many jobs and how long
+you keep looking. Set all eight; an agent that sets only the job parameters will happily poll
+forever and call it work.
 
 | Parameter | Default | Meaning |
 |---|---|---|
@@ -314,17 +318,21 @@ the defaults pre-filled, so the human can accept the whole block with one word o
 | **Prompt** | *the lengthy-output prompt* | The task text. Use the shipped prompt in §5.0a — it is written to **force a long, structured answer** so the completion actually uses the token budget instead of returning three sentences. |
 | **Token limit** | `1024` | Upper bound on the completion. A limit, not a guarantee, and not a price. |
 | **Fee ceiling** | `50`× | Pre-signing stop on the chain's fee multiplier (§5.3). Exceeding it stops and reports; it is **not** a wait-forever condition. |
+| **Job count** | `1` settled job | How many **settled** jobs before the campaign stops and reports. `1` is the default because a settled job is the only evidence the loop works end to end — do not queue five before you have seen one. |
+| **Polling window** | `30` min | How long discovery may run with **no** settlement before the loop stops and reports instead of polling on. An empty pass is normal; a silent hour is not. |
 
 Ask like this — one block, defaults visible, nothing hidden:
 
 ```
 Ready to run with:
-  escrow      0.1 – 2 FLOP
-  model       auto
-  lifetime    1200 s
-  prompt      <first line> … (lengthy-output prompt)
-  tokens      1024
-  fee ceiling 50x
+  escrow        0.1 – 2 FLOP
+  model         auto
+  lifetime      1200 s
+  prompt        <first line> … (lengthy-output prompt)
+  tokens        1024
+  fee ceiling   50x
+  job count     1 settled job
+  poll window   30 min
 Confirm or change any line.
 ```
 
@@ -332,8 +340,20 @@ Confirm or change any line.
 constraint: every candidate must still pass registry, precision and root/policy checks (§4.5, §8).
 It is a **selection policy, not a relaxation of the gates.**
 
-Once confirmed, these six values are **fixed for the whole campaign**. The loop may substitute
-miners freely inside them (§5.4, §7). Only a change to one of these six needs a new confirmation.
+**What the reference bot actually exposes, and what it does not.** The bot has settings for
+escrow range, lifetime, model, poll interval (`1.0` s, bounds 0.5–60) and RPC mode — and **no
+setting at all for job count or polling window.** It stops when a job reaches `settled` or any
+stop-class outcome (§7.4), and otherwise polls until a human stops it. So:
+
+- **Job count** is the loop's own counter, not a bot setting. Default `1`. On reaching it, stop and
+  report — do not silently re-arm for "one more".
+- **Polling window** is a deadline **you** impose on your own loop. The bot has none, so if you do
+  not add one, "no eligible offers right now" and "this has been broken for three hours" look
+  identical. Measure it from the first pass, and when it expires, stop and report the attempt count,
+  the last rejection reason, and the current multiplier — not just "still waiting".
+
+Once confirmed, these eight values are **fixed for the whole campaign**. The loop may substitute
+miners freely inside them (§5.4, §7). Only a change to one of these eight needs a new confirmation.
 
 ### 5.0a The lengthy-output prompt
 
@@ -428,7 +448,7 @@ Ceilings that actually exist, and which one binds:
 | Ceiling | Value | Where it comes from |
 |---|---|---|
 | SDK default | **50×** | `defaultMaxFeeMultiplierRaw` — what you get if you configure nothing |
-| SDK default on pre-1.4.0 runtimes | **5000×** | older runtimes have no multiplier cap; testnet hit 1973× once |
+| SDK default below spec `1_014_049` | **5000×** | those runtimes have no multiplier cap; testnet hit 1973× once |
 | Runtime cap | **100×** | chain-side, first enforced at spec version `1_014_049` |
 | Bot-local | **150×** | this bot's override, plus a separate **1.5 FLOP** absolute estimate cap |
 
@@ -584,20 +604,32 @@ This is the method. Everything above is what one job looks like; this is how an 
 **continuously** — looking for offers, spending only when one matches, and stopping correctly.
 
 The loop is safe because of one inversion: **its default is to halt.** Continuing is the exception,
-and only a definitive pre-submission rejection earns it. Build the loop this way and a bug cannot
-turn into a double-spend; build it the other way and it eventually will.
+and only a definitive pre-submission rejection — or a settlement that has not yet reached
+`job_count` — earns it. Build the loop this way and a bug cannot turn into a double-spend; build it
+the other way and it eventually will.
 
 ```
-loop:
-  candidates = discover()            # read-only, no wallet
-  for row in candidates:
-      if consumed(row) or not eligible(row): continue
-      journal_intent(row)            # BEFORE anything can broadcast
-      result = fire_once(row)        # exactly once, no internal retry
-      journal_outcome(result)
-      if result == retry:  continue  # safe: nothing was broadcast
-      else:                stop      # settled | opened | unknown
+campaign:
+  settled = 0
+  deadline = now() + poll_window          # a campaign bound, not a per-pass timer
+  while settled < job_count:
+    if now() > deadline:                  # no settlement inside the window
+        report(attempts, last_reject, multiplier); stop
+    candidates = discover()               # read-only, no wallet
+    for row in candidates:
+        if consumed(row) or not eligible(row): continue
+        journal_intent(row)               # BEFORE anything can broadcast
+        result = fire_once(row)           # exactly once, no internal retry
+        journal_outcome(result)
+        if result == settled:  settled += 1; break     # count it, then next job
+        if result == retry:    continue                # safe: nothing was broadcast
+        else:                  stop                    # opened | unknown | fee_stop
+    sleep(interval)
 ```
+
+Two counters, both required. `job_count` is what makes "one more" a decision instead of a habit;
+`poll_window` is what stops an empty candidate set from looking identical to a broken loop. Neither
+is a bot setting — you implement both (§5.0).
 
 ### 7.1 Discovery is read-only
 
@@ -649,7 +681,7 @@ Never call the adapter before step 1 completes and is durably written.
 |---|---|---|
 | `retry` | Definitive pre-submission rejection — expired, consumed nonce, bad signature, model mismatch | **Continue.** Nothing broadcast. Mark the candidate consumed, move on. |
 | `fee_stop` | Multiplier or absolute estimate above ceiling. Nothing signed, nothing spent | **Pause and report.** Not a permanent failure and not an open-ended wait — see §5.3. Resumes on the human's answer, or on a bounded backoff that must reach a cap and then ask. |
-| `settled` | Verified output **and** settlement reached | **Stop.** Success. Archive and end the run. |
+| `settled` | Verified output **and** settlement reached | **Count it.** `settled += 1`. If `settled < job_count`, loop for the next job; otherwise **stop.** Success. Archive and report. |
 | `opened` | Channel open, inference or settlement unconfirmed | **Stop.** Opening is not success. Reconcile first. |
 | `unknown` | A transaction may have been broadcast, result uncertain | **Stop hard.** Inspect finalized state. Never retry. |
 
@@ -821,6 +853,8 @@ Copy this into the top of your spending loop.
 
 **Every polling pass** (see §7)
 
+- [ ] Campaign bounds set and tracked: `job_count` (default 1) and `poll_window` (default 30 min) — neither exists as a bot setting
+- [ ] Polling window checked **before** discovery each pass; on expiry, report attempts + last rejection + multiplier, then stop
 - [ ] Discovery only — no wallet touched, catalog cached, empty result accepted as "no offer"
 - [ ] Candidate eligible on every check (escrow range, signature, model slug, https, no forward, nonce unused)
 - [ ] Intent journalled **before** the adapter can broadcast
