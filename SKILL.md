@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.7.0
+version: 1.8.0
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -106,6 +106,13 @@ Each one exists because the alternative loses funds.
     first channel whose escrow is still locked; two channels at risk is twice the exposure, not
     twice the chance (§7.8).
 
+16. **Price the attempt, not the escrow, against your balance.**
+    The opening transaction pays its fee whether or not the session succeeds. Free balance must
+    cover escrow + opening fee + settlement fee + margin before you open. A live run opened a
+    0.2 FLOP channel, was charged 0.4603 FLOP in fees, failed, and left 0.0902 FLOP in a wallet
+    that had passed an escrow-only check. An escrow that fits a balance that cannot pay its own
+    fees is a locked channel, not a job (§4.2).
+
 ---
 
 ## 2. What you are actually buying
@@ -205,7 +212,7 @@ Then verify the genesis directly. The public testnet RPC is `wss://testnet.flop.
 If this does not match, **stop**. Do not pass `--rpc` overrides from untrusted sources and do not
 proceed on a "close enough" genesis.
 
-### 4.2 Check the balance you are about to spend from
+### 4.2 Preflight the full open cost against free balance
 
 ```bash
 flop --network testnet balance <YOUR_SS58_ADDRESS>
@@ -213,6 +220,47 @@ flop --network testnet balance <YOUR_SS58_ADDRESS>
 
 Confirm this address is the one you intend. A common and unrecoverable error is spending from a
 wallet you did not mean to fund.
+
+**The affordability test is not `escrow <= balance`.** The opening transaction is broadcast and
+included whether or not the session that follows succeeds, so its fee is charged even when
+inference fails, times out, or never starts (rule 6). What must fit in the free balance is the
+whole cost of *trying*:
+
+```
+free balance  >=  escrow  +  opening fee estimate  +  settlement fee estimate  +  margin
+```
+
+- **Escrow** — the amount the selected offer will lock (`--max-flop`). It is locked, then either
+  paid to the miner or refunded via `timeout`; it is not burned. It still has to be free before
+  you open.
+- **Opening fee** — the `paymentInfo` estimate for the real opening transaction (same signer,
+  nonce, era, tip), at the current multiplier. This is the line that gets charged when the
+  attempt fails.
+- **Settlement fee** — the estimate for the closing transaction. It is a second transaction with
+  its own fee and finality wait (§5.2), and it must fit inside the same balance.
+- **Margin** — at least the recovery fee estimate (§8.2a) plus a small buffer. A wallet that can
+  open but cannot afford to close or recover has bought a locked channel, not a job.
+
+**Why the escrow check alone is not enough — a live failure.** A run opened a **0.2 FLOP** channel
+on a wallet that had passed an escrow-only balance check. The opening transaction was included
+and charged **0.4603 FLOP** in fees; the session then failed, and the wallet was left with
+**0.0902 FLOP** — too little to open another channel, too little to pay a recovery transaction,
+with the 0.2 FLOP still locked. The escrow fit; the attempt did not. The fee was more than twice
+the escrow.
+
+If the sum does not fit: **do not open.** Present it as a numbered decision, not a silent skip:
+
+```
+Decision: free balance 0.55 FLOP; a 0.2 FLOP escrow needs ~0.46 FLOP opening fee and
+~0.05 FLOP to close at the current multiplier. Short by ~0.16 FLOP. Nothing signed, nothing spent.
+  1 — wait for the multiplier to fall, then re-quote (recommended)
+  2 — lower the escrow to <n> FLOP so the total fits
+  3 — top up, or cancel the campaign
+Reply with one number.
+```
+
+Re-run this arithmetic **immediately before each opening**, not once per campaign: the fee
+multiplier moves, and a balance that fit an hour ago may not fit now.
 
 ### 4.3 Resolve the model identity (hash, not name)
 
@@ -566,6 +614,9 @@ Confirmation expires in 90 seconds. Stop prevents NEW openings only.
 Note what this does: it states the **full escrow may be paid**, it states **no automatic replay**,
 it distinguishes a token **limit** from a guarantee, and it states that **stop is not a cancel**.
 Expiry plus a settings-equality check means a stale confirmation cannot fire against changed settings.
+Two numbers belong beside the bounds: the **free balance** and the **total required at the current
+multiplier** — escrow + opening fee + settlement fee + margin (§4.2). If those do not fit, do not
+present a confirmation at all; present the stop decision from §4.2.
 
 **Never ask "shall I proceed?"** That question has no answer that records a decision: "yes" does
 not say which bounds were seen, and a distracted human can agree to anything. Every decision
@@ -1046,6 +1097,7 @@ Copy this into the top of your spending loop.
 
 - [ ] `flop agent-key status` — caps not exhausted, session not expired
 - [ ] Genesis verified, balance confirmed on the intended address
+- [ ] Free balance covers escrow + opening fee + settlement fee + margin (§4.2), re-quoted immediately before each opening
 - [ ] Model resolved to a **hash**, precision read from the registry
 - [ ] Signed offer found; empty result treated as "no offer", not an error
 - [ ] Offer validated: genesis, identity, signature, expiry, exact lifetime, min escrow, nonce unused
@@ -1104,6 +1156,13 @@ recovery fee. Size `--fund-flop` accordingly: it is the ceiling on everything.
 **The fee term is not constant.** Fees scale with the chain multiplier, so the same job costs
 meaningfully more at 97× than at 10×. That is why the multiplier ceiling is a budget parameter and
 not just a guard: raising it changes what a job costs, while leaving the escrow line untouched.
+
+**A failed attempt still costs the opening fee.** The fee is charged at inclusion, not at success:
+a live run paid **0.4603 FLOP** on a **0.2 FLOP** escrow, the session failed, and the wallet was
+left with **0.0902 FLOP** plus the escrow still locked. That is why the preflight in §4.2 tests
+escrow + opening fee + settlement fee + margin against free balance — and re-quotes it immediately
+before every opening. The maximum loss on a failed attempt is the fee; the escrow is only
+recoverable, and only if the balance can still pay the recovery transaction.
 
 **A recovery fee can exceed the line it is recovering.** At ~81× the `computeChannel.timeout` fee
 was estimated at ~1.09 FLOP against a 0.5 FLOP escrow, on a wallet holding 0.55 FLOP. Budget the
