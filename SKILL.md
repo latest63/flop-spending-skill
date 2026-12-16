@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.6.1
+version: 1.6.2
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -341,7 +341,11 @@ Ready to run with:
   fee ceiling   50x
   job count     1 settled job
   poll window   30 min
-Confirm or change any line.
+
+Reply with one:
+  1 — run with these eight values
+  2 — change a line (name it)
+  3 — cancel; nothing is spent
 ```
 
 `auto` model does **not** mean "accept anything". It means the model gate is the only model
@@ -546,6 +550,26 @@ Confirmation expires in 90 seconds. Stop prevents NEW openings only.
 Note what this does: it states the **full escrow may be paid**, it states **no automatic replay**,
 it distinguishes a token **limit** from a guarantee, and it states that **stop is not a cancel**.
 Expiry plus a settings-equality check means a stale confirmation cannot fire against changed settings.
+
+**Never ask "shall I proceed?"** That question has no answer that records a decision: "yes" does
+not say which bounds were seen, and a distracted human can agree to anything. Every decision
+point — the opening confirmation, a fee-ceiling refusal (§5.3), recovery versus refund (§6), an
+unknown outcome — is presented as a short numbered list of concrete options, each with its
+consequence, one marked as the default you recommend. The human answers with a single number.
+
+```
+Decision: fee multiplier 94x exceeds the 50x ceiling. Nothing signed, nothing spent.
+  1 — stop for now (recommended); no spend, re-check multiplier when you say
+  2 — raise ceiling to <n>x for this campaign; next opening costs ~<fee> FLOP
+  3 — cancel the campaign
+Reply with one number.
+```
+
+Rules for the list itself: three options at most; every option names what happens next, not just
+a label; the recommended default is explicit and honest about its cost; no option hides a spend;
+and "yes/no" is used only when the choice truly is binary — then still state what yes does and
+what no does. If the reply is not one of the listed options (or there is no reply), treat it as
+**stop**; never read silence or an unrelated message as confirmation.
 
 **A confirmation binds the parameters, not one miner.** It fixes the job parameters — escrow cap,
 model, lifetime, prompt, token limit — and authorises the polling loop to **substitute candidates
@@ -888,6 +912,8 @@ Copy this into the top of your spending loop.
 - [ ] `nextFeeMultiplier` read and compared to the ceiling **before** firing; refusal reported, not waited on
 - [ ] Fee estimated on the real transaction; refused if unavailable or above the absolute cap
 - [ ] Full commitment shown and explicitly confirmed (full escrow may be paid; no auto-replay)
+- [ ] Every decision offered as numbered options with consequences — never a bare "shall I proceed?"
+- [ ] Non-answers and silence treated as stop, never as confirmation
 - [ ] `--via offer` used; `force` only with eyes open
 - [ ] Output verified, answer persisted, settlement requested
 - [ ] Success declared only at `settled`, never at `open`
