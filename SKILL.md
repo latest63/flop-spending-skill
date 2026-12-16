@@ -1,7 +1,7 @@
 ---
 name: flop-inference-spending
 description: Spend FLOP on the FLOP testnet safely from an AI agent using the polling method — continuously discover signed miner offers, bound the spend, open a compute channel, run verified inference, and settle. Use when an agent needs to pay for inference on FLOP, run a continuous spending loop, evaluate offer terms, choose a payment mode, or set spending limits before signing anything.
-version: 1.6.0
+version: 1.6.1
 platforms: [linux, macos]
 metadata:
   hermes:
@@ -89,11 +89,12 @@ Each one exists because the alternative loses funds.
     hang; raising your own ceiling is a spend decision you are not authorised to make. See §5.3.
 
 14. **A `via=force` error is never resolved by switching to force.**
-    The SDK throws `durable direct sessions require via=force` when you pass `onPrepared` or
-    `onVerified` on an `offer`-path session. That error is the guard working, not a missing flag.
-    Remove the callback and journal the intent yourself; never "fix" it by setting
+    The SDK throws `durable direct sessions require via=force` when you pass `onPrepared` on an
+    `offer`-path session. That error is the guard working, not a missing flag.
+    Remove `onPrepared` and journal the intent yourself; never "fix" it by setting
     `via: "force"`, which skips offer discovery and locks escrow with no matched counterparty.
-    See §6, "The `onPrepared` trap".
+    (`onVerified` is allowed on the offer path and is the right hook for persisting the verified
+    output before the settlement ACK — see §6.)
 
 ---
 
@@ -583,11 +584,11 @@ acknowledgement — that is a materially different risk: your escrow is locked b
 agreed to serve you. **Prefer `offer`.** Use `force` only when you understand that you are
 committing funds without a matched counterparty.
 
-### The `onPrepared` trap: journalling callbacks switch you to force
+### The `onPrepared` trap: the durable-session callback is force-only
 
 If you go through the SDK to pass a fee ceiling (§5.3), you may be tempted to pass `onPrepared`
-or `onVerified` so the SDK persists the prepared intent for you. **Do not.** In the SDK, those
-callbacks are the durable-session path and that path is force-only:
+so the SDK persists the prepared intent for you. **Do not.** `onPrepared` is the durable-session
+path and that path is force-only:
 
 ```js
 if (options.onPrepared && via !== "force")
@@ -603,12 +604,17 @@ skips offer discovery entirely — in the SDK the offer list is literally empty 
 signed terms at all, only your escrow locked against a miner who has not agreed to serve you.
 
 **The rule:** when running `via: "offer"` through the SDK, journal the intent **yourself** before
-the call (§6, "Journal before you broadcast") and pass **neither** `onPrepared` nor `onVerified`.
-Reserve those callbacks for a deliberate durable/force flow with its own recovery procedure —
-never as a convenience, and never as a way to satisfy the journalling requirement.
+the call (§6, "Journal before you broadcast") and pass **no `onPrepared`**. Reserve `onPrepared`
+for a deliberate durable/force flow with its own recovery procedure — never as a convenience, and
+never as a way to satisfy the journalling requirement.
 
-If you see `durable direct sessions require via=force`, the correct response is to **remove the
-callback**, not to add `via: "force"`.
+If you see `durable direct sessions require via=force`, the correct response is to **remove
+`onPrepared`**, not to add `via: "force"`.
+
+**`onVerified` is different — it is allowed on the offer path.** The guard checks `onPrepared`
+only. `onVerified` fires after the turn is verified and *before* any payment ACK is published, so
+it is the right place to persist the verified output and recovery claim on an `offer`-path
+session. Use it there; do not conflate the two callbacks.
 
 `--max-flop` is the channel escrow, and **cooperative close pays the miner all of it**.
 
@@ -864,7 +870,7 @@ Copy this into the top of your spending loop.
 - [ ] Created the agent key with `--fund-flop` set to the total you are willing to lose
 - [ ] Set `--cap-flop`, `--daily-flop`, `--tx-flop`, `--ttl-hours`
 - [ ] Delegate seed in the OS secret store, not a file in the repo
-- [ ] Passed **no** `onPrepared`/`onVerified` on an `offer`-path session; journalled intent myself instead
+- [ ] Passed **no `onPrepared`** on an `offer`-path session; journalled intent myself and used `onVerified` for the verified output
 - [ ] Escrow min/max, exact lifetime, **fee-multiplier ceiling**, and absolute fee cap all configured
 - [ ] Fee ceiling set **below** the runtime cap (100×) if you want it to be the binding stop
 - [ ] A lock exists so two processes cannot sign from one account
@@ -901,7 +907,7 @@ Copy this into the top of your spending loop.
 **On anything unexpected**
 
 - [ ] Classify: pre-submission (retry safe) vs. may-have-broadcast (STOP)
-- [ ] `durable direct sessions require via=force` → remove the callback; never "fix" it with `via: "force"`
+- [ ] `durable direct sessions require via=force` → remove `onPrepared`; never "fix" it with `via: "force"`
 - [ ] If unknown: stop, reconcile read-only against finalized state, do not retry
 - [ ] If the work is wrong: challenge, do not settle
 - [ ] After the campaign: `flop agent-key drain` to prove nothing is in flight, then `revoke`
